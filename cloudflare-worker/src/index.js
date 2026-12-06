@@ -64,6 +64,18 @@ async function mirror(request, rest) {
 const KEY = new Uint8Array([189,243,221,44,25,236,67,208,161,40,162,161,71,178,233,138,80,55,220,96,137,21,157,80,238,156,7,167,111,239,6,185]);
 const KEY32 = new Uint32Array(KEY.buffer.slice(0));
 
+// First source that answers 200, cached at the edge for ttl seconds; otherwise a 404/502 response.
+async function fetchFirst(sources, ttl) {
+  let last = null;
+  for (const src of sources) {
+    try {
+      last = await fetch(src, { cf: { cacheTtl: ttl, cacheEverything: true } });
+      if (last.ok) return last;
+    } catch (err) { last = null; }
+  }
+  return new Response('Mirror could not get it', { status: last && last.status === 404 ? 404 : 502, headers: { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*' } });
+}
+
 function scramble(buf) {
   const b = new Uint8Array(buf);
   const words = b.length >>> 2;
@@ -82,24 +94,42 @@ async function scrambled(request, token, ctx) {
     for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i) ^ KEY[i & 31];
     rest = new TextDecoder('utf-8', { fatal: true }).decode(b);
   } catch (err) { return notFound(); }
+  const badPath = f => f.split('/').some(s => s === '..' || s === '.' || s === '');
+  // Two kinds of token:
+  //   "<commit|main>/<file>"      a file of Achroma's build (achroma-ubg/svg), checked against the manifest
+  //   "@<repo>@<ref>/<file>"      another achroma-ubg repo that Achroma loads from jsDelivr at runtime, like
+  //                               its engine (achroma-ubg/engine@latest: transport client, runtime, wasm)
   const m = /^([0-9a-f]{40}|main)\/(.+)$/.exec(rest);
-  if (!m || m[2].split('/').some(s => s === '..' || s === '.' || s === '')) return notFound();
-  const pinned = m[1] !== 'main';
+  const e = /^@([\w.-]+)@([\w.-]+)\/(.+)$/.exec(rest);
+  let maxAge, upstreamFetch;
+  if (m && !badPath(m[2])) {
+    maxAge = m[1] !== 'main' ? 31536000 : 0; // a commit never changes
+    upstreamFetch = () => mirror(new Request(request.url), '/~mirror/' + rest);
+  } else if (e && !badPath(e[3])) {
+    const [, repo, ref, file] = e;
+    const pinnedRef = /^[0-9a-f]{40}$/.test(ref);
+    maxAge = pinnedRef ? 31536000 : 3600; // "latest" and branches move, so only an hour
+    upstreamFetch = () => fetchFirst([
+      `https://cdn.jsdelivr.net/gh/achroma-ubg/${repo}@${ref}/${file}`,
+      `https://fastly.jsdelivr.net/gh/achroma-ubg/${repo}@${ref}/${file}`,
+      `https://raw.githubusercontent.com/achroma-ubg/${repo}/${ref === 'latest' ? 'HEAD' : ref}/${file}`
+    ], pinnedRef ? 2592000 : 3600);
+  } else return notFound();
   const cache = caches.default;
   const key = new Request(new URL(request.url).origin + '/~d/' + token);
-  if (pinned) {
+  if (maxAge) {
     const hit = await cache.match(key);
     if (hit) return request.method === 'HEAD' ? new Response(null, { headers: hit.headers }) : hit;
   }
-  const upstream = await mirror(new Request(request.url), '/~mirror/' + rest);
+  const upstream = await upstreamFetch();
   if (!upstream.ok) return upstream;
   const body = scramble(await upstream.arrayBuffer());
   const res = new Response(body, { status: 200, headers: {
     'content-type': 'application/octet-stream',
     'access-control-allow-origin': '*',
-    'cache-control': pinned ? 'public, max-age=31536000, immutable' : 'no-store'
+    'cache-control': maxAge >= 31536000 ? 'public, max-age=31536000, immutable' : maxAge ? 'public, max-age=' + maxAge : 'no-store'
   } });
-  if (pinned && ctx) ctx.waitUntil(cache.put(key, res.clone()));
+  if (maxAge && ctx) ctx.waitUntil(cache.put(key, res.clone()));
   return request.method === 'HEAD' ? new Response(null, { headers: res.headers }) : res;
 }
 
