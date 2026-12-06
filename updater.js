@@ -93,7 +93,59 @@ function customWisp() {
   new MutationObserver(place).observe(document.documentElement, { childList: true, subtree: true });
   document.addEventListener('DOMContentLoaded', place);
 }
-const CUSTOM_WISP = '(' + customWisp + ')();';
+// Shows "achromatize" wherever Achroma's own pages show "achroma" (text, tooltips, placeholders),
+// keeping the case: achroma -> achromatize, Achroma -> Achromatize, ACHROMA -> ACHROMATIZE.
+// Display only: typed input values (the address bar while you edit it) and code are left alone,
+// so achroma:// addresses keep working. Sites opened through the proxy are separate documents and are not touched.
+function achromatize() {
+  var RE = /achroma(?!tize)/gi, ATTRS = ['title', 'aria-label', 'placeholder', 'alt'];
+  function swap(s) { return s.replace(RE, function (m) { return m === m.toUpperCase() ? 'ACHROMATIZE' : m[0] === 'A' ? 'Achromatize' : 'achromatize'; }); }
+  function skip(node) { var p = node.parentNode; return !p || /^(script|style|textarea|noscript)$/i.test(p.nodeName) || p.isContentEditable; }
+  function fixText(node) { if (RE.test(node.nodeValue) && !skip(node)) node.nodeValue = swap(node.nodeValue); RE.lastIndex = 0; }
+  function fixAttrs(el) {
+    for (var i = 0; i < ATTRS.length; i++) { var v = el.getAttribute(ATTRS[i]); if (v && RE.test(v)) el.setAttribute(ATTRS[i], swap(v)); RE.lastIndex = 0; }
+  }
+  function fixTree(root) {
+    if (root.nodeType === 3) return fixText(root);
+    if (root.nodeType !== 1 && root.nodeType !== 9) return;
+    if (root.nodeType === 1) fixAttrs(root);
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT), n;
+    while ((n = walker.nextNode())) n.nodeType === 3 ? fixText(n) : fixAttrs(n);
+  }
+  new MutationObserver(function (list) {
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (m.type === 'characterData') fixText(m.target);
+      else if (m.type === 'attributes') fixAttrs(m.target);
+      else for (var j = 0; j < m.addedNodes.length; j++) fixTree(m.addedNodes[j]);
+    }
+  }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
+  fixTree(document);
+
+  // Text boxes (the address bar): show achromatize:// while editing, and hand achroma:// back to the
+  // app on Enter, so typing either one opens Achroma's own pages.
+  var nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  function setInput(el, v) {
+    var all = el.selectionStart === 0 && el.selectionEnd === el.value.length;
+    nativeValue.set.call(el, v);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    try { if (all) el.select(); } catch (e) {}
+  }
+  function isText(el) { return el && /^input$/i.test(el.nodeName) && /^(text|search|url)?$/i.test(el.getAttribute('type') || ''); }
+  function showNew(el) { if (isText(el) && document.activeElement === el && /^achroma:\/\//i.test(el.value)) setInput(el, el.value.replace(/^achroma:\/\//i, 'achromatize://')); }
+  // The app fills the box itself when it gets focus, so check again once it has.
+  window.addEventListener('focusin', function (e) {
+    var el = e.target;
+    showNew(el);
+    setTimeout(function () { showNew(el); }, 0);
+    setTimeout(function () { showNew(el); }, 60);
+  }, true);
+  window.addEventListener('keydown', function (e) {
+    var el = e.target;
+    if (e.key === 'Enter' && isText(el) && /^achromatize:\/\//i.test(el.value)) setInput(el, el.value.replace(/^achromatize:\/\//i, 'achroma://'));
+  }, true);
+}
+const CUSTOM_WISP = '(' + customWisp + ')();(' + achromatize + ')();';
 // Adds the snippet to Achroma's own HTML pages (only files in the build, never proxied sites).
 async function withCustomWisp(res, req, path) {
   if (path === null || req.mode !== 'navigate' || !/\.html?$/i.test(path) || !u.some(b => b['m']['files'][path])) return res;
