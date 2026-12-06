@@ -21,12 +21,51 @@ const FILES = {
   '/updater.js': ['/updater.js', 'text/javascript; charset=utf-8']
 };
 
+// Mirror of Achroma's build files, so they come from this domain when a school filter blocks or
+// alters them on Achroma's own hosts. updater.js asks for /~mirror/<commit>/<file> (or main/m.json).
+// Every file is checked against the signed manifest's SHA-256 in the browser, so a mirror can't change
+// anything. Sent as application/octet-stream so filters don't rewrite them as web pages.
+const ACHROMA_REPO = 'achroma-ubg/svg';
+async function mirror(request, rest) {
+  const m = /^\/~mirror\/([0-9a-f]{40}|main)\/(.+)$/.exec(rest);
+  if (!m || m[2].split('/').some(s => s === '..' || s === '.' || s === '')) {
+    return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  }
+  const [, ref, file] = m;
+  const pinned = ref !== 'main'; // a commit never changes, so it can be cached for a long time
+  const sources = [
+    `https://raw.githubusercontent.com/${ACHROMA_REPO}/${ref}/${file}`,
+    `https://cdn.jsdelivr.net/gh/${ACHROMA_REPO}@${ref}/${file}`
+  ];
+  let upstream = null;
+  for (const src of sources) {
+    try {
+      upstream = await fetch(src, { cf: { cacheTtl: pinned ? 2592000 : 60, cacheEverything: true } });
+      if (upstream.ok) break;
+    } catch (err) { upstream = null; }
+  }
+  if (!upstream || !upstream.ok) {
+    const status = upstream && upstream.status === 404 ? 404 : 502;
+    return new Response('Mirror could not get ' + file, { status, headers: { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*' } });
+  }
+  const headers = new Headers({
+    'content-type': 'application/octet-stream',
+    'access-control-allow-origin': '*',
+    'cache-control': pinned ? 'public, max-age=31536000, immutable' : 'public, max-age=60'
+  });
+  const len = upstream.headers.get('content-length');
+  if (len) headers.set('content-length', len);
+  return new Response(request.method === 'HEAD' ? null : upstream.body, { status: 200, headers });
+}
+
 export default {
   async fetch(request) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
     }
-    const entry = FILES[new URL(request.url).pathname];
+    const pathname = new URL(request.url).pathname;
+    if (pathname.startsWith('/~mirror/')) return mirror(request, pathname);
+    const entry = FILES[pathname];
     // Any other path: a first visit to a deep link, before the service worker is installed. Start at "/".
     if (!entry) return new Response(null, { status: 307, headers: { location: '/' } });
 
