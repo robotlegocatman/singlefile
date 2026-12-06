@@ -58,12 +58,58 @@ async function mirror(request, rest) {
   return new Response(request.method === 'HEAD' ? null : upstream.body, { status: 200, headers });
 }
 
+// Scrambled mirror: /~d/<token>, token = base64url(("<ref>/<file>") XOR KEY), answered with the file's bytes
+// XOR KEY (byte i ^ KEY[i % 32]). Filters that read names or contents see only noise. updater.js has the
+// same key (MKEY) and unscrambles before checking the hash.
+const KEY = new Uint8Array([189,243,221,44,25,236,67,208,161,40,162,161,71,178,233,138,80,55,220,96,137,21,157,80,238,156,7,167,111,239,6,185]);
+const KEY32 = new Uint32Array(KEY.buffer.slice(0));
+
+function scramble(buf) {
+  const b = new Uint8Array(buf);
+  const words = b.length >>> 2;
+  const w = new Uint32Array(b.buffer, b.byteOffset, words); // 4 bytes at a time keeps CPU low on 4 MB files
+  for (let i = 0; i < words; i++) w[i] ^= KEY32[i & 7];
+  for (let i = words << 2; i < b.length; i++) b[i] ^= KEY[i & 31];
+  return b;
+}
+
+async function scrambled(request, token, ctx) {
+  const notFound = () => new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  let rest;
+  try {
+    const bin = atob(token.replace(/-/g, '+').replace(/_/g, '/'));
+    const b = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i) ^ KEY[i & 31];
+    rest = new TextDecoder('utf-8', { fatal: true }).decode(b);
+  } catch (err) { return notFound(); }
+  const m = /^([0-9a-f]{40}|main)\/(.+)$/.exec(rest);
+  if (!m || m[2].split('/').some(s => s === '..' || s === '.' || s === '')) return notFound();
+  const pinned = m[1] !== 'main';
+  const cache = caches.default;
+  const key = new Request(new URL(request.url).origin + '/~d/' + token);
+  if (pinned) {
+    const hit = await cache.match(key);
+    if (hit) return request.method === 'HEAD' ? new Response(null, { headers: hit.headers }) : hit;
+  }
+  const upstream = await mirror(new Request(request.url), '/~mirror/' + rest);
+  if (!upstream.ok) return upstream;
+  const body = scramble(await upstream.arrayBuffer());
+  const res = new Response(body, { status: 200, headers: {
+    'content-type': 'application/octet-stream',
+    'access-control-allow-origin': '*',
+    'cache-control': pinned ? 'public, max-age=31536000, immutable' : 'no-store'
+  } });
+  if (pinned && ctx) ctx.waitUntil(cache.put(key, res.clone()));
+  return request.method === 'HEAD' ? new Response(null, { headers: res.headers }) : res;
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
     }
     const pathname = new URL(request.url).pathname;
+    if (pathname.startsWith('/~d/')) return scrambled(request, pathname.slice(4), ctx);
     if (pathname.startsWith('/~mirror/')) return mirror(request, pathname);
     const entry = FILES[pathname];
     // Any other path: a first visit to a deep link, before the service worker is installed. Start at "/".
