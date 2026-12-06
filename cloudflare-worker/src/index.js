@@ -151,6 +151,73 @@ function readToken(token) {
   return new TextDecoder('utf-8', { fatal: true }).decode(b);
 }
 
+// /~i/<token>: a picture from any site (tab favicons, shortcut icons), for Achroma's screens where a school
+// filter blocks the site itself. Images only: pages, scripts and other text are refused, and the reply is
+// sandboxed so an SVG can't run anything on our domain.
+const ICON_MAX = 2 * 1024 * 1024;
+function iconType(b, type) {
+  if (b[0] === 0x89 && b[1] === 0x50) return 'image/png';
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
+  if (b[0] === 0x47 && b[1] === 0x49) return 'image/gif';
+  if (b[0] === 0 && b[1] === 0 && b[2] === 1 && b[3] === 0) return 'image/x-icon';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) return 'image/webp';
+  if (/^image\//i.test(type)) return type;
+  const head = new TextDecoder().decode(b.subarray(0, 256)).trimStart().toLowerCase();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml';
+  return null;
+}
+async function icon(request, token) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method not allowed', { status: 405 });
+  let target;
+  try { target = new URL(readToken(token)); } catch (err) { return new Response('Not found', { status: 404 }); }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') return new Response('Not found', { status: 404 });
+  let res;
+  try {
+    res = await fetch(target.href, {
+      headers: { accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8', 'user-agent': request.headers.get('user-agent') || 'Mozilla/5.0' },
+      redirect: 'follow', cf: { cacheTtl: 86400, cacheEverything: true }
+    });
+  } catch (err) {
+    return new Response('Could not reach ' + target.hostname, { status: 502 });
+  }
+  if (!res.ok) return new Response(null, { status: res.status === 404 ? 404 : 502 });
+  if (Number(res.headers.get('content-length') || 0) > ICON_MAX) return new Response('Too big', { status: 413 });
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.length > ICON_MAX) return new Response('Too big', { status: 413 });
+  const type = iconType(buf, res.headers.get('content-type') || '');
+  if (!type) return new Response('Not an image', { status: 415 });
+  return new Response(request.method === 'HEAD' ? null : buf, {
+    headers: {
+      'content-type': type,
+      'cache-control': 'public, max-age=86400',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    }
+  });
+}
+
+// /~build: the latest commit of achroma-ubg/svg on GitHub, for the home page's corner. Read from git's own
+// ref list (no API rate limit), with the GitHub API as a backup.
+async function buildInfo() {
+  let sha = null;
+  try {
+    const r = await fetch('https://github.com/achroma-ubg/svg.git/info/refs?service=git-upload-pack', {
+      headers: { 'user-agent': 'git/2.47.0' }, cf: { cacheTtl: 120, cacheEverything: true }
+    });
+    if (r.ok) { const m = (await r.text()).match(/([0-9a-f]{40}) refs\/heads\/main\n/); if (m) sha = m[1]; }
+  } catch (err) { /* try the API */ }
+  if (!sha) {
+    try {
+      const r = await fetch('https://api.github.com/repos/achroma-ubg/svg/commits/main', {
+        headers: { 'user-agent': 'achromatize', accept: 'application/vnd.github.sha' }, cf: { cacheTtl: 120, cacheEverything: true }
+      });
+      if (r.ok) { const t = (await r.text()).trim(); if (/^[0-9a-f]{40}$/.test(t)) sha = t; }
+    } catch (err) { /* give up */ }
+  }
+  if (!sha) return new Response(JSON.stringify({ error: 'GitHub unreachable' }), { status: 502, headers: { 'content-type': 'application/json' } });
+  return new Response(JSON.stringify({ sha }), { headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=120' } });
+}
+
 async function outside(request, token) {
   let target;
   try { target = new URL(readToken(token)); } catch (err) { return new Response('Not found', { status: 404 }); }
@@ -274,6 +341,8 @@ export default {
     const p = new URL(request.url).pathname;
     if (p.startsWith('/~x/')) return outside(request, p.slice(4));
     if (p === '/~ai/chat') return aiChat(request, env, ctx);
+    if (p.startsWith('/~i/')) return icon(request, p.slice(4));
+    if (p === '/~build') return buildInfo();
     if (p.startsWith('/~w/')) {
       const rest = p.slice(4);
       if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket' || !/^[\w\-\/]*$/.test(rest)) {

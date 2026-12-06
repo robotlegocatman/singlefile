@@ -40,7 +40,7 @@ export default {
     if (path === '/a') return new Response(null, { status: 307, headers: { location: '/a/' + url.search } });
     if (path.startsWith('/a/')) {
       const rest = path.slice(2);
-      if (read && (ACHROMATIZE_FILES.includes(rest) || rest.startsWith('/~mirror/') || rest.startsWith('/~d/'))) {
+      if (read && (ACHROMATIZE_FILES.includes(rest) || rest.startsWith('/~mirror/') || rest.startsWith('/~d/') || rest.startsWith('/~i/') || rest === '/~build')) {
         return fetch(ACHROMATIZE + rest + url.search, { method: request.method, headers: request.headers });
       }
       // Once Achromatize's service worker is installed it answers /a/ itself; this is a first visit to a deep link.
