@@ -103,8 +103,21 @@ async function scrambled(request, token, ctx) {
   return request.method === 'HEAD' ? new Response(null, { headers: res.headers }) : res;
 }
 
+// Wisp through this Worker (/~w/), the same tunnel the poop.skin router has at /a/~w/.
+const WISP = 'https://wisp.moderncentral.net/wisp/';
+
 export default {
   async fetch(request, env, ctx) {
+    const p = new URL(request.url).pathname;
+    if (p.startsWith('/~w/')) {
+      const rest = p.slice(4);
+      if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket' || !/^[\w\-\/]*$/.test(rest)) {
+        return new Response('This address only takes WebSocket connections.', { status: 426, headers: { upgrade: 'websocket' } });
+      }
+      const headers = new Headers(request.headers);
+      headers.delete('host');
+      return fetch(WISP + rest, { headers });
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
     }

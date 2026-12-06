@@ -6,9 +6,47 @@
 // adds a "Wisp server" box (Browsing section) that saves a different server in localStorage.
 // Achroma's Roblox pages (_rbx/) use special /_rbx/wisp/ endpoints and keep Achroma's servers.
 function customWisp() {
-  var DEFAULT = 'wss://wisp.moderncentral.net/wisp/', KEY = 'custom-wisp';
-  function current() { try { return localStorage.getItem(KEY) || DEFAULT; } catch (e) { return DEFAULT; } }
-  var pick = function () { return current(); };  try { Object.defineProperty(window, '__ACHROMA_TRANSPORT__', { configurable: false, get: function () { return pick; }, set: function () {} }); } catch (e) {}
+  var DEFAULT = 'wss://wisp.moderncentral.net/wisp/', KEY = 'custom-wisp', ROUTE = 'achromatize-wisp-route';
+  // The same server through this site: poop.skin's router passes /a/~w/ (the singlefile Worker /~w/) on to
+  // DEFAULT, so a filter that blocks wisp.moderncentral.net but allows this site still lets pages load.
+  var TUNNEL = (location.protocol === 'http:' ? 'ws://' : 'wss://') + location.host + (location.pathname.indexOf('/a/') === 0 ? '/a/' : '/') + '~w/';
+  function custom() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  // Up = the socket opens and the first packet is Wisp's CONTINUE (type 3).
+  function wispUp(url, ms) {
+    return new Promise(function (done) {
+      var ws, timer = setTimeout(function () { end(false); }, ms);
+      function end(ok) { clearTimeout(timer); try { ws.close(); } catch (e) {} done(ok); done = function () {}; }
+      try { ws = new WebSocket(url); } catch (e) { return end(false); }
+      ws.binaryType = 'arraybuffer';
+      ws.onmessage = function (e) { end(new Uint8Array(e.data)[0] === 3); };
+      ws.onerror = function () { end(false); };
+      ws.onclose = function () { end(false); };
+    });
+  }
+  // No custom server: use whichever route answers first, remembered for this tab (all its frames).
+  var chosen = null;
+  function auto() {
+    if (chosen) return chosen;
+    var known = null;
+    try { known = sessionStorage.getItem(ROUTE); } catch (e) {}
+    if (known === TUNNEL || known === DEFAULT) return (chosen = Promise.resolve(known));
+    return (chosen = new Promise(function (resolve) {
+      var left = 2, done = false;
+      [TUNNEL, DEFAULT].forEach(function (u) {
+        wispUp(u, 7000).then(function (ok) {
+          if (done) return;
+          if (ok) {
+            done = true;
+            try { sessionStorage.setItem(ROUTE, u); } catch (e) {}
+            console.info('[Wisp] connected ' + (u === TUNNEL ? 'through this site: ' : 'directly: ') + u);
+            return resolve(u);
+          }
+          if (--left === 0) { done = true; console.error('[Wisp] neither ' + TUNNEL + ' nor ' + DEFAULT + ' answered'); resolve(TUNNEL); }
+        });
+      });
+    }));
+  }
+  var pick = function () { var c = custom(); return c || auto(); };  try { Object.defineProperty(window, '__ACHROMA_TRANSPORT__', { configurable: false, get: function () { return pick; }, set: function () {} }); } catch (e) {}
   if (!/\/pages\/settings\.html$/.test(location.pathname)) return;
 
   // Accepts "wisp.example.com/wisp" too: adds wss:// and the trailing "/" Wisp needs. null = not a Wisp address.
@@ -30,20 +68,37 @@ function customWisp() {
       ws.onerror = function () { clearTimeout(timer); done(false); };
     });
   }
-  var HINT = 'The server sites load through. Leave empty to use the default (' + DEFAULT + ').';
+  var HINT = 'The server sites load through. Leave empty to pick the best route to ours automatically.';
   function build() {
     var group = document.createElement('section');
     group.className = 'settings-group';
     group.id = 'custom-wisp-group';
     group.innerHTML =
-      '<h2 class="settings-group-header">Proxy server</h2>' +
+      '<h2 class="settings-group-header">Advanced</h2>' +
       '<div class="settings-row"><div class="settings-row-text"><div class="settings-row-title">Wisp server</div>' +
       '<div class="settings-row-subtext" id="custom-wisp-hint"></div></div>' +
       '<div class="settings-row-control" style="display:flex;align-items:center;gap:8px">' +
       '<label class="settings-field" style="width:min(280px,42vw)"><input class="settings-field-input" id="custom-wisp-input" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url" aria-label="Wisp server" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px"></label>' +
       '<button type="button" id="custom-wisp-save" style="height:40px;padding:0 16px;border-radius:12px;border:1px solid #ffffff24;background:#ffffff14;color:#ffffffe6;font:inherit;font-size:13.5px;font-weight:500;cursor:var(--achroma-pointer,pointer)">Save</button>' +
-      '</div></div>';
-    var input = group.querySelector('input'), save = group.querySelector('button'), hint = group.querySelector('#custom-wisp-hint');
+      '</div></div>' +
+      '<div class="settings-row"><div class="settings-row-text"><div class="settings-row-title">Debug console</div>' +
+      '<div class="settings-row-subtext">Shows a &gt;_ button you can drag to either side. It opens a log of errors and connections, handy when a site won\'t load.</div></div>' +
+      '<div class="settings-row-control"><button type="button" role="switch" aria-label="Debug console" class="settings-toggle" id="achromatize-console-switch"><span class="settings-toggle-thumb"></span></button></div></div>';
+    var input = group.querySelector('input'), save = group.querySelector('#custom-wisp-save'), hint = group.querySelector('#custom-wisp-hint');
+    // Debug console on/off: saved in localStorage; the main page hears the change (storage event) and shows or hides it.
+    var sw = group.querySelector('#achromatize-console-switch');
+    function showSwitch() {
+      var on = false;
+      try { on = localStorage.getItem('achromatize-console') === '1'; } catch (e) {}
+      sw.classList.toggle('on', on);
+      sw.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+    sw.addEventListener('click', function () {
+      var on = sw.getAttribute('aria-checked') !== 'true';
+      try { localStorage.setItem('achromatize-console', on ? '1' : '0'); } catch (e) {}
+      showSwitch();
+    });
+    showSwitch();
     input.placeholder = DEFAULT;
     try { input.value = localStorage.getItem(KEY) || ''; } catch (e) {}
     function say(text, color) { hint.textContent = text; hint.style.color = color || ''; }
@@ -263,7 +318,189 @@ function tabPresets() {
 }
 
 const LOGO_D = "M260 618L260 618Q251 618 239.5 610Q228 602 220 591.5Q212 581 212 572L212 572Q212 557 223 531.5Q234 506 248.5 481Q263 456 271 444L271 444Q257 456 235.5 482.5Q214 509 189.5 538.5Q165 568 142.5 589Q120 610 104 610L104 610Q82 610 68.5 594.5Q55 579 55 557L55 557Q55 527 72 492.5Q89 458 116.5 425.5Q144 393 176.5 366Q209 339 240.5 323Q272 307 297 307L297 307Q324 307 341 319.5Q358 332 358 357L358 357Q358 361 356.5 372Q355 383 349 383L349 383Q346 383 339.5 374Q333 365 322 356Q311 347 294 347L294 347Q266 347 235.5 367.5Q205 388 177 419.5Q149 451 128 484Q107 517 96 541L96 541Q93 548 90.5 556Q88 564 88 572L88 572Q88 581 93 581L93 581Q98 581 114.5 570Q131 559 138 554L138 554Q173 529 204.5 497Q236 465 261 431L261 431Q269 420 276 409Q283 398 290 388L290 388Q295 381 300 381L300 381Q311 381 321.5 396Q332 411 332 422L332 422Q332 427 330.5 428Q329 429 324 434L324 434Q309 449 294.5 476Q280 503 269.5 530.5Q259 558 254 577L254 577Q253 580 252.5 584.5Q252 589 257 588L257 588Q267 585 289.5 565.5Q312 546 338.5 520.5Q365 495 386.5 473Q408 451 415 442L415 442Q417 440 419.5 437.5Q422 435 425 435L425 435Q432 435 432 442L432 442Q432 446 416 465.5Q400 485 376 510.5Q352 536 327 560.5Q302 585 283.5 601.5Q265 618 260 618ZM443 623L443 623Q410 623 390.5 601Q371 579 371 545L371 545Q371 513 391.5 475Q412 437 444.5 401Q477 365 512 338Q547 311 575 301L575 301Q588 296 599 296L599 296Q612 296 616 302Q620 308 622.5 315Q625 322 631 326L631 326Q642 332 642 347L642 347Q642 358 636.5 373.5Q631 389 621 400.5Q611 412 597 412L597 412Q584 412 584 401L584 401Q584 394 591 386Q598 378 605 368.5Q612 359 612 350L612 350Q612 341 603 341L603 341Q586 341 561 358.5Q536 376 510 404Q484 432 461 463.5Q438 495 424 523Q410 551 410 569L410 569Q410 582 416.5 590.5Q423 599 436 599L436 599Q457 599 483 587Q509 575 532.5 558Q556 541 571 528L571 528Q599 503 625.5 477.5Q652 452 678 426L678 426Q681 423 685 423L685 423Q694 423 694 431L694 431Q694 435 678 452.5Q662 470 640 492Q618 514 599 532Q580 550 574 555L574 555Q558 569 535.5 585Q513 601 489 612Q465 623 443 623ZM810 620L810 620Q795 620 775 610Q755 600 755 583L755 583Q755 568 766 545Q777 522 793 496Q809 470 826 445.5Q843 421 855.5 403.5Q868 386 871 380L871 380Q885 361 888 356Q891 351 892 348L892 348Q884 354 867 366.5Q850 379 833 392Q816 405 808 412L808 412Q752 461 714.5 505.5Q677 550 645 600L645 600Q644 601 640 601.5Q636 602 634 602L634 602Q628 602 616.5 599Q605 596 607 586L607 586Q613 571 623 554Q633 537 651 507.5Q669 478 698 424L698 424Q707 407 728.5 368Q750 329 781.5 279Q813 229 852.5 179.5Q892 130 938 91Q984 52 1034 35L1034 35Q1047 30 1057 30L1057 30Q1076 30 1083.5 42.5Q1091 55 1104 63L1104 63Q1112 68 1112 79L1112 79Q1112 95 1085.5 122.5Q1059 150 1018 182.5Q977 215 932 247Q887 279 847.5 306Q808 333 787 348L787 348Q783 356 771.5 373.5Q760 391 747 411Q734 431 723 448Q712 465 709 472L709 472Q737 446 768.5 417Q800 388 830.5 361Q861 334 884 315L884 315Q889 311 896.5 310Q904 309 909 309L909 309Q923 309 942 321Q961 333 961 350L961 350Q961 361 949 372L949 372Q919 399 888 434.5Q857 470 832 509L832 509Q825 521 812.5 544Q800 567 800 581L800 581Q800 591 806 591L806 591Q818 591 839.5 578Q861 565 886.5 544.5Q912 524 937.5 502Q963 480 983 461Q1003 442 1012 432L1012 432Q1018 426 1022 426L1022 426Q1028 426 1028 432L1028 432Q1028 435 1024 441L1024 441Q1011 458 986 483.5Q961 509 931 535.5Q901 562 873.5 583.5Q846 605 828 616L828 616Q821 620 810 620ZM808 309L808 309Q816 303 835.5 289.5Q855 276 879.5 258.5Q904 241 928 223.5Q952 206 968 192L968 192Q1000 164 1021.5 146Q1043 128 1059 104L1059 104Q1063 99 1064 95Q1065 91 1065 88L1065 88Q1065 82 1059.5 79Q1054 76 1046 76L1046 76Q1031 76 1007 92Q983 108 955 134.5Q927 161 899 192Q871 223 847 253.5Q823 284 808 309ZM1093 621L1093 621Q1077 621 1059.5 604.5Q1042 588 1042 572L1042 572Q1042 552 1056 526.5Q1070 501 1089 477Q1108 453 1122 435.5Q1136 418 1136 412L1136 412L1136 410Q1127 402 1119 394.5Q1111 387 1097 387L1097 387Q1087 387 1071.5 399Q1056 411 1040 427Q1024 443 1011 457Q998 471 992 476L992 476Q988 480 984.5 481Q981 482 979 482L979 482Q975 482 975 478L975 478Q975 474 979 470L979 470Q995 449 1016 427Q1037 405 1054 386.5Q1071 368 1074 360L1074 360Q1082 337 1090.5 319Q1099 301 1118 285L1118 285Q1126 277 1137 272Q1148 267 1159 267L1159 267Q1169 267 1175.5 272.5Q1182 278 1182 289L1182 289Q1182 301 1171.5 313Q1161 325 1147 335.5Q1133 346 1122.5 354Q1112 362 1113 367L1113 367Q1119 371 1136.5 377Q1154 383 1161 383L1161 383Q1169 383 1176 380Q1183 377 1190 377L1190 377Q1200 377 1210 383Q1220 389 1220 401L1220 401Q1220 411 1212.5 419.5Q1205 428 1197 434L1197 434Q1185 443 1165 461Q1145 479 1124.5 501Q1104 523 1089.5 544.5Q1075 566 1075 582L1075 582Q1075 586 1077 590L1077 590Q1078 591 1081 591L1081 591Q1101 591 1126 573Q1151 555 1176.5 529Q1202 503 1224.5 477.5Q1247 452 1263 438L1263 438Q1265 436 1268 434Q1271 432 1274 432L1274 432Q1279 432 1279 439L1279 439Q1279 443 1265.5 459Q1252 475 1231 497Q1210 519 1187.5 542Q1165 565 1146 582.5Q1127 600 1119 607L1119 607Q1108 616 1103 618.5Q1098 621 1093 621ZM1283 620L1283 620Q1254 620 1240 596.5Q1226 573 1226 548L1226 548Q1226 514 1244 474.5Q1262 435 1287.5 399Q1313 363 1333 340L1333 340Q1338 334 1346 334L1346 334Q1355 334 1364 341L1364 341Q1385 326 1412.5 314Q1440 302 1466 302L1466 302Q1511 302 1511 348L1511 348Q1511 392 1489.5 429Q1468 466 1442 501L1442 501Q1435 510 1428.5 518Q1422 526 1414 534L1414 534Q1458 522 1491 494Q1524 466 1556 436L1556 436Q1560 432 1563.5 429.5Q1567 427 1573 427L1573 427Q1578 427 1578 434L1578 434Q1578 435 1575 439Q1572 443 1571 445L1571 445Q1538 485 1489.5 519.5Q1441 554 1388 562L1388 562Q1369 581 1340 600.5Q1311 620 1283 620ZM1361 541L1361 541Q1365 541 1368.5 541Q1372 541 1376 540L1376 540Q1396 516 1417.5 483Q1439 450 1454 414.5Q1469 379 1469 350L1469 350Q1469 332 1452 332L1452 332Q1435 332 1413 342Q1391 352 1376 363L1376 363L1376 366Q1376 376 1360.5 394.5Q1345 413 1327.5 432Q1310 451 1302 464L1302 464Q1299 497 1315 519Q1331 541 1361 541ZM1284 603L1284 603Q1303 603 1321.5 589Q1340 575 1353 563L1353 563Q1329 561 1309.5 546.5Q1290 532 1274 514L1274 514Q1271 520 1266 537Q1261 554 1261 571L1261 571Q1261 584 1266 593.5Q1271 603 1284 603ZM1920 621L1920 621Q1909 621 1894 612.5Q1879 604 1867.5 591.5Q1856 579 1856 566L1856 566Q1856 549 1870 523Q1884 497 1904.5 469Q1925 441 1944.5 416.5Q1964 392 1976 377L1976 377Q1990 359 1989 356.5Q1988 354 1988 351L1988 351Q1960 365 1925 392.5Q1890 420 1858 450Q1826 480 1806 504L1806 504Q1792 520 1779.5 537.5Q1767 555 1755 573L1755 573Q1748 583 1737.5 594Q1727 605 1714 605L1714 605Q1707 605 1701.5 600Q1696 595 1696 588L1696 588Q1696 574 1714.5 545.5Q1733 517 1753 483L1753 483Q1766 461 1781.5 437.5Q1797 414 1808.5 395Q1820 376 1820 369L1820 369L1819 369Q1816 369 1805.5 374Q1795 379 1794 380L1794 380Q1745 413 1700.5 462Q1656 511 1619 555L1619 555Q1612 564 1604 573.5Q1596 583 1588 592L1588 592Q1584 596 1577 598.5Q1570 601 1564 601L1564 601Q1558 601 1547.5 597Q1537 593 1537 583L1537 583Q1537 571 1548 548Q1559 525 1575.5 496Q1592 467 1610.5 438.5Q1629 410 1644.5 386.5Q1660 363 1667 352L1667 352Q1636 379 1611.5 401.5Q1587 424 1556 462L1556 462Q1554 464 1548 470Q1542 476 1536 477L1536 477Q1534 477 1531.5 474Q1529 471 1530 469L1530 469Q1531 464 1544 448.5Q1557 433 1576 413Q1595 393 1614 373Q1633 353 1647.5 338Q1662 323 1665 319L1665 319Q1687 296 1704.5 282Q1722 268 1738 268L1738 268Q1747 268 1759 276Q1771 284 1771 295L1771 295Q1771 299 1769 300L1769 300Q1724 337 1689 384.5Q1654 432 1623 479L1623 479Q1622 480 1616.5 490Q1611 500 1604 512Q1597 524 1592 533Q1587 542 1588 541L1588 541Q1641 491 1699.5 434.5Q1758 378 1813 332L1813 332Q1821 325 1831 320Q1841 315 1852 315L1852 315Q1864 315 1871.5 322.5Q1879 330 1879 342L1879 342Q1879 355 1871 368Q1863 381 1856 392L1856 392Q1846 410 1834.5 428Q1823 446 1818 457L1818 457Q1864 416 1906 377.5Q1948 339 1991 311L1991 311Q2001 304 2015 304L2015 304Q2024 304 2038.5 307Q2053 310 2064.5 316Q2076 322 2076 333L2076 333Q2076 339 2072 344.5Q2068 350 2063 354L2063 354L2016 394Q2003 406 1984.5 427.5Q1966 449 1948.5 474.5Q1931 500 1919.5 527Q1908 554 1908 577L1908 577Q1908 591 1915 591L1915 591Q1919 591 1924 588.5Q1929 586 1935 583L1935 583Q1956 571 1980 548Q2004 525 2027.5 499Q2051 473 2069 453Q2087 433 2096 428L2096 428Q2098 426 2101.5 427Q2105 428 2105 431L2105 431Q2105 435 2101 440Q2097 445 2095 448L2095 448Q2078 468 2063.5 486.5Q2049 505 2031 525L2031 525Q2010 549 1984.5 575.5Q1959 602 1931 618L1931 618Q1927 621 1920 621ZM2239 618L2239 618Q2230 618 2218.5 610Q2207 602 2199 591.5Q2191 581 2191 572L2191 572Q2191 557 2202 531.5Q2213 506 2227.5 481Q2242 456 2250 444L2250 444Q2236 456 2214.5 482.5Q2193 509 2168.5 538.5Q2144 568 2121.5 589Q2099 610 2083 610L2083 610Q2061 610 2047.5 594.5Q2034 579 2034 557L2034 557Q2034 527 2051 492.5Q2068 458 2095.5 425.5Q2123 393 2155.5 366Q2188 339 2219.5 323Q2251 307 2276 307L2276 307Q2303 307 2320 319.5Q2337 332 2337 357L2337 357Q2337 361 2335.5 372Q2334 383 2328 383L2328 383Q2325 383 2318.5 374Q2312 365 2301 356Q2290 347 2273 347L2273 347Q2245 347 2214.5 367.5Q2184 388 2156 419.5Q2128 451 2107 484Q2086 517 2075 541L2075 541Q2072 548 2069.5 556Q2067 564 2067 572L2067 572Q2067 581 2072 581L2072 581Q2077 581 2093.5 570Q2110 559 2117 554L2117 554Q2152 529 2183.5 497Q2215 465 2240 431L2240 431Q2248 420 2255 409Q2262 398 2269 388L2269 388Q2274 381 2279 381L2279 381Q2290 381 2300.5 396Q2311 411 2311 422L2311 422Q2311 427 2309.5 428Q2308 429 2303 434L2303 434Q2288 449 2273.5 476Q2259 503 2248.5 530.5Q2238 558 2233 577L2233 577Q2232 580 2231.5 584.5Q2231 589 2236 588L2236 588Q2246 585 2268.5 565.5Q2291 546 2317.5 520.5Q2344 495 2365.5 473Q2387 451 2394 442L2394 442Q2396 440 2398.5 437.5Q2401 435 2404 435L2404 435Q2411 435 2411 442L2411 442Q2411 446 2395 465.5Q2379 485 2355 510.5Q2331 536 2306 560.5Q2281 585 2262.5 601.5Q2244 618 2239 618ZM2445 635L2445 635Q2427 635 2414.5 623Q2402 611 2395.5 593.5Q2389 576 2389 560L2389 560Q2389 544 2393 528.5Q2397 513 2404 498L2404 498Q2417 469 2435.5 433.5Q2454 398 2475.5 360.5Q2497 323 2519 292L2519 292Q2502 299 2479.5 307.5Q2457 316 2450 316L2450 316Q2446 315 2444.5 310Q2443 305 2443 300L2443 300Q2443 279 2463 272L2463 272Q2494 262 2546 254L2546 254Q2584 204 2628.5 154Q2673 104 2719 75L2719 75Q2728 69 2739 80.5Q2750 92 2751 104L2751 104Q2751 115 2743 119L2743 119Q2703 144 2669 175.5Q2635 207 2599 247L2599 247Q2619 244 2634 243Q2649 242 2653 242L2653 242Q2656 242 2663 241.5Q2670 241 2678 241L2678 241Q2690 241 2700.5 243Q2711 245 2711 250L2711 250Q2711 254 2702.5 256.5Q2694 259 2684 259.5Q2674 260 2669 261L2669 261Q2639 265 2615.5 269Q2592 273 2572 279L2572 279Q2549 307 2536.5 326Q2524 345 2515.5 360.5Q2507 376 2495 395L2495 395Q2469 445 2450.5 497Q2432 549 2432 581L2432 581Q2432 586 2433 589Q2434 592 2439 592L2439 592Q2445 592 2450.5 588.5Q2456 585 2460 581L2460 581Q2474 570 2486.5 555.5Q2499 541 2511 528L2511 528Q2533 504 2556 481Q2579 458 2601 435L2601 435Q2603 433 2605 431.5Q2607 430 2609 430L2609 430Q2616 430 2616 438L2616 438Q2616 441 2612 447L2612 447Q2600 463 2586 478.5Q2572 494 2559 510L2559 510Q2533 541 2507.5 571Q2482 601 2457 633L2457 633Q2454 634 2451 634.5Q2448 635 2445 635ZM2794 232L2794 232Q2771 232 2771 215L2771 215Q2771 203 2784 189Q2797 175 2822 169L2822 169Q2837 165 2846.5 164.5Q2856 164 2865 161L2865 161Q2861 180 2848.5 202Q2836 224 2816 229L2816 229Q2806 232 2794 232ZM2634 630L2634 630Q2618 630 2604.5 617Q2591 604 2588 589L2588 589Q2591 570 2601.5 542.5Q2612 515 2626 485Q2640 455 2654 428.5Q2668 402 2678 386L2678 386Q2659 403 2637.5 424Q2616 445 2597 463L2597 463Q2596 464 2592.5 467Q2589 470 2586 470L2586 470Q2579 470 2579 464L2579 464Q2579 459 2583 455L2583 455Q2610 425 2639.5 395Q2669 365 2697 333L2697 333Q2706 322 2712.5 315.5Q2719 309 2733 309L2733 309Q2739 309 2751.5 311.5Q2764 314 2772.5 320Q2781 326 2775 335L2775 335Q2768 346 2751 371Q2734 396 2712.5 428Q2691 460 2670.5 492.5Q2650 525 2637 551Q2624 577 2624 590L2624 590Q2624 596 2628 596L2628 596Q2634 596 2648.5 585Q2663 574 2677.5 561.5Q2692 549 2697 545L2697 545Q2726 520 2754 493.5Q2782 467 2807 438L2807 438Q2809 436 2812.5 432Q2816 428 2820 428L2820 428Q2825 428 2825 434L2825 434Q2825 441 2820 448L2820 448Q2807 464 2791 479.5Q2775 495 2761 510L2761 510Q2735 536 2710.5 561.5Q2686 587 2662 614L2662 614Q2657 620 2649.5 625Q2642 630 2634 630ZM2983 626L2983 626Q2976 626 2976 615L2976 615Q2984 605 2990.5 592Q2997 579 2997 569L2997 569Q2997 558 2987 553.5Q2977 549 2962 549L2962 549Q2941 549 2915 555Q2889 561 2868 567.5Q2847 574 2839 577L2839 577Q2833 579 2827.5 585.5Q2822 592 2816 595L2816 595Q2800 604 2783 604L2783 604Q2773 604 2765 598.5Q2757 593 2757 581L2757 581Q2757 571 2765 563L2765 563Q2777 550 2806 528Q2835 506 2870.5 479Q2906 452 2941 425Q2976 398 3001 374.5Q3026 351 3032 337L3032 337L3032 335Q3032 330 3020 330Q3008 330 3003 330L3003 330Q2988 330 2967.5 334Q2947 338 2928.5 345.5Q2910 353 2902 365L2902 365Q2899 368 2896.5 369.5Q2894 371 2889 371L2889 371Q2881 370 2871 363Q2861 356 2861 346L2861 346Q2861 332 2879 323.5Q2897 315 2923 311.5Q2949 308 2972.5 306.5Q2996 305 3008 305L3008 305Q3052 303 3080 310.5Q3108 318 3108 334L3108 334Q3108 345 3091 359L3091 359Q3051 391 2999 426.5Q2947 462 2894.5 497.5Q2842 533 2799 565L2799 565Q2811 559 2839.5 551Q2868 543 2902 536.5Q2936 530 2966 525.5Q2996 521 3009 521L3009 521Q3025 521 3038 526.5Q3051 532 3049 542L3049 542Q3045 564 3032 583.5Q3019 603 3005.5 614.5Q2992 626 2983 626ZM3144 600L3144 600Q3084 600 3084 541L3084 541Q3084 518 3096.5 487.5Q3109 457 3130 426Q3151 395 3177 368.5Q3203 342 3230.5 325.5Q3258 309 3282 309L3282 309Q3290 309 3293.5 312.5Q3297 316 3299 324L3299 324Q3301 328 3302 333Q3303 338 3305 343L3305 343Q3309 350 3312 357Q3315 364 3315 372L3315 372Q3315 382 3310 389.5Q3305 397 3298 403L3298 403Q3288 412 3268 425.5Q3248 439 3224.5 452.5Q3201 466 3179.5 476Q3158 486 3145 488L3145 488Q3136 502 3126.5 522.5Q3117 543 3117 560L3117 560Q3117 569 3121.5 576Q3126 583 3136 583L3136 583Q3152 583 3178.5 567.5Q3205 552 3234 529.5Q3263 507 3287.5 485.5Q3312 464 3324 452L3324 452L3356 418Q3362 412 3369 412L3369 412Q3375 412 3375 417L3375 417Q3375 423 3358 441.5Q3341 460 3317.5 482.5Q3294 505 3274 523.5Q3254 542 3248 547L3248 547Q3227 565 3200 582.5Q3173 600 3144 600ZM3162 462L3162 462Q3172 456 3192.5 443Q3213 430 3235 414Q3257 398 3272.5 382Q3288 366 3288 354L3288 354Q3288 351 3287 349L3287 349Q3286 348 3283 348L3283 348Q3270 348 3252 362Q3234 376 3216 395.5Q3198 415 3183.5 433.5Q3169 452 3162 462Z";
-const CUSTOM_WISP = '(' + customWisp + ')();(' + achromatize + ')();(' + achromatizeLogo + ')(' + JSON.stringify(LOGO_D) + ');(' + tabPresets + ')();';
+// Debug console, like Lumen's: a >_ button you drag anywhere (it bounces to the nearest side and stays there),
+// which opens a log of console messages, errors, failed requests and WebSocket (Wisp) connections.
+// Turned on in Settings > Advanced (localStorage 'achromatize-console'); logging runs even while it's hidden.
+// Every Achroma document logs; frames hand their lines to the parent, and the top Achroma page shows them.
+// The top page (app.svg) is XHTML inside SVG, so elements are made with the XHTML namespace.
+function achromatizeConsole() {
+  if (window.__achromatizeLog) return;
+  var KEY = 'achromatize-console', POS = 'achromatize-console-pos', XH = 'http://www.w3.org/1999/xhtml', MAX = 500;
+  var up = null;
+  try { if (window.parent !== window && typeof window.parent.__achromatizeLog === 'function') up = window.parent.__achromatizeLog; } catch (e) {}
+  var where = up ? (location.pathname.split('/').pop() || 'frame') : '';
+  var buffer = [], body = null;
+  function stamp() {
+    var d = new Date(), p = function (n, l) { return String(n).padStart(l || 2, '0'); };
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + '.' + p(d.getMilliseconds(), 3);
+  }
+  function show(line) {
+    var el = document.createElementNS(XH, 'div');
+    el.className = 'azc-line' + (line.type ? ' azc-' + line.type : '');
+    el.textContent = '[' + line.time + '] ' + (line.where ? '(' + line.where + ') ' : '') + line.msg;
+    body.appendChild(el);
+    while (body.childNodes.length > MAX) body.removeChild(body.firstChild);
+    body.scrollTop = body.scrollHeight;
+  }
+  var log = window.__achromatizeLog = function (msg, type, from, time) {
+    msg = String(msg).slice(0, 2000);
+    if (up) { try { return up(msg, type, from || where, time || stamp()); } catch (e) { up = null; } }
+    var line = { msg: msg, type: type || '', where: from || '', time: time || stamp() };
+    buffer.push(line);
+    if (buffer.length > MAX) buffer.shift();
+    if (body) show(line);
+  };
+  function text(a) {
+    if (a instanceof Error) return a.name + ': ' + a.message;
+    if (a && typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
+    return String(a);
+  }
+  ['log', 'info', 'warn', 'error', 'debug'].forEach(function (level) {
+    var orig = console[level];
+    if (typeof orig !== 'function') return;
+    console[level] = function () {
+      try { log('[' + level + '] ' + Array.prototype.map.call(arguments, text).join(' '), level === 'error' ? 'error' : level === 'warn' ? 'warn' : ''); } catch (e) {}
+      return orig.apply(console, arguments);
+    };
+  });
+  window.addEventListener('error', function (e) {
+    if (e.target && e.target !== window) log('[Load failed] ' + (e.target.src || e.target.href || e.target.nodeName), 'error');
+    else log('[Error] ' + e.message + (e.filename ? ' (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : ''), 'error');
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) { log('[Unhandled] ' + text(e.reason), 'error'); });
+  var origFetch = window.fetch;
+  if (origFetch) window.fetch = function (input) {
+    var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    return origFetch.apply(this, arguments).then(function (res) {
+      if (!res.ok && res.status) log('[Fetch ' + res.status + '] ' + url, 'warn');
+      return res;
+    }, function (err) { log('[Fetch failed] ' + url + ' -> ' + (err && err.message), 'error'); throw err; });
+  };
+  var NativeWS = window.WebSocket;
+  if (NativeWS) {
+    var WS = function (url, protocols) {
+      log('[WS connecting] ' + url);
+      var ws = protocols === undefined ? new NativeWS(url) : new NativeWS(url, protocols);
+      ws.addEventListener('open', function () { log('[WS open] ' + url, 'ok'); });
+      ws.addEventListener('error', function () { log('[WS error] ' + url, 'error'); });
+      ws.addEventListener('close', function (ev) { log('[WS closed] ' + url + ' (code ' + ev.code + (ev.reason ? ', ' + ev.reason : '') + ')', ev.code === 1000 || ev.code === 1005 ? '' : 'warn'); });
+      return ws;
+    };
+    WS.prototype = NativeWS.prototype;
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (k) { WS[k] = NativeWS[k]; });
+    window.WebSocket = WS;
+  }
+  if (up) return; // only the top Achroma page draws the console
+
+  function el(tag, attrs, kids) {
+    var n = document.createElementNS(XH, tag);
+    for (var k in attrs || {}) n.setAttribute(k, attrs[k]);
+    (kids || []).forEach(function (c) { n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
+  }
+  var CSS =
+    '#azc-btn{position:fixed;right:14px;bottom:56px;z-index:2147483000;width:40px;height:40px;box-sizing:border-box;border-radius:11px;border:1px solid rgba(255,255,255,.14);background:rgba(14,14,18,.88);color:rgba(255,255,255,.7);font:700 13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;align-items:center;justify-content:center;cursor:pointer;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);touch-action:none;user-select:none;-webkit-user-select:none;transition:color .2s,border-color .2s,transform .06s;padding:0;margin:0}' +
+    '#azc-btn:hover{color:#fff;border-color:rgba(255,255,255,.32)}' +
+    '#azc-btn:active{transform:scale(.965)}' +
+    '#azc-btn.dragging{cursor:grabbing;transition:none;transform:scale(1.08);box-shadow:0 10px 28px rgba(0,0,0,.45)}' +
+    '#azc-btn.snapping{transition:left .55s cubic-bezier(.34,1.56,.64,1),top .55s cubic-bezier(.34,1.56,.64,1),color .2s,border-color .2s}' +
+    '#azc-panel{position:fixed;left:14px;right:14px;bottom:104px;max-height:38vh;z-index:2147483001;display:none;flex-direction:column;background:rgba(10,10,13,.96);border:1px solid rgba(255,255,255,.18);border-radius:14px;overflow:hidden;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e4e4e7;box-shadow:0 18px 45px rgba(0,0,0,.65)}' +
+    '#azc-panel.open{display:flex}' +
+    '#azc-panel.top{bottom:auto;top:62px}' +
+    '.azc-head{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,.04);border-bottom:1px solid rgba(255,255,255,.1);font-weight:700;color:#fff}' +
+    '.azc-head button{background:rgba(255,255,255,.08);border:none;color:#fff;border-radius:6px;padding:4px 10px;font:inherit;font-weight:500;font-size:11px;cursor:pointer;margin-left:6px}' +
+    '.azc-head button:hover{background:rgba(255,255,255,.16)}' +
+    '.azc-body{overflow-y:auto;padding:10px 12px;flex:1;min-height:60px}' +
+    '.azc-line{margin-bottom:4px;word-break:break-all;white-space:pre-wrap}' +
+    '.azc-error{color:#f87171}.azc-warn{color:#fbbf24}.azc-ok{color:#4ade80}';
+
+  function build() {
+    var host = document.querySelector('body') || document.documentElement;
+    if (!host || document.getElementById('azc-root')) return;
+    var btn = el('button', { type: 'button', id: 'azc-btn', title: 'Debug console', 'aria-label': 'Debug console' }, ['>_']);
+    var clear = el('button', { type: 'button' }, ['Clear']);
+    var copy = el('button', { type: 'button' }, ['Copy']);
+    var close = el('button', { type: 'button', 'aria-label': 'Close' }, ['✕']);
+    body = el('div', { 'class': 'azc-body' });
+    var panel = el('div', { id: 'azc-panel', role: 'log' }, [el('div', { 'class': 'azc-head' }, [el('span', {}, ['Console']), el('span', {}, [copy, clear, close])]), body]);
+    var root = el('div', { id: 'azc-root' }, [el('style', {}, [CSS]), btn, panel]);
+    host.appendChild(root);
+    buffer.forEach(show);
+
+    function setOn(on) {
+      root.style.display = on ? '' : 'none';
+      if (!on) panel.classList.remove('open');
+      else restore(false);
+    }
+    function isOn() { try { return localStorage.getItem(KEY) === '1'; } catch (e) { return false; } }
+    window.addEventListener('storage', function (e) { if (e.key === KEY || e.key === null) setOn(isOn()); });
+
+    btn.addEventListener('click', function () {
+      if (btn.__dragged) return; // a drag ends with a click; ignore it
+      panel.classList.toggle('open');
+      body.scrollTop = body.scrollHeight;
+    });
+    close.addEventListener('click', function () { panel.classList.remove('open'); });
+    clear.addEventListener('click', function () { buffer.length = 0; while (body.firstChild) body.removeChild(body.firstChild); });
+    copy.addEventListener('click', function () {
+      var t = buffer.map(function (l) { return '[' + l.time + '] ' + (l.where ? '(' + l.where + ') ' : '') + l.msg; }).join('\n');
+      var done = function () { copy.textContent = 'Copied'; setTimeout(function () { copy.textContent = 'Copy'; }, 1200); };
+      if (navigator.clipboard) navigator.clipboard.writeText(t).then(done, function () {});
+    });
+
+    // Drag the button anywhere; on release it bounces to the nearest left/right edge and keeps that spot.
+    var M = 14, drag = null;
+    function clampTop(y) { return Math.min(Math.max(y, M), window.innerHeight - btn.offsetHeight - M); }
+    function snapTo(side, top, animate) {
+      var y = clampTop(top);
+      btn.classList.toggle('snapping', !!animate);
+      btn.style.left = (side === 'right' ? window.innerWidth - btn.offsetWidth - M : M) + 'px';
+      btn.style.top = y + 'px';
+      btn.style.bottom = 'auto';
+      panel.classList.toggle('top', y + btn.offsetHeight / 2 > window.innerHeight / 2 ? false : true);
+      try { localStorage.setItem(POS, JSON.stringify({ side: side, top: y / window.innerHeight })); } catch (e) {}
+      if (animate) setTimeout(function () { btn.classList.remove('snapping'); }, 600);
+    }
+    function restore(animate) {
+      var s = null;
+      try { s = JSON.parse(localStorage.getItem(POS) || 'null'); } catch (e) {}
+      if (s && (s.side === 'left' || s.side === 'right')) snapTo(s.side, s.top * window.innerHeight, animate);
+    }
+    btn.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return;
+      var r = btn.getBoundingClientRect();
+      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: e.clientX - r.left, oy: e.clientY - r.top, moved: false };
+      try { btn.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    btn.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 6) return;
+      if (!drag.moved) { drag.moved = true; btn.classList.remove('snapping'); btn.classList.add('dragging'); }
+      e.preventDefault();
+      btn.style.left = Math.min(Math.max(e.clientX - drag.ox, 0), window.innerWidth - btn.offsetWidth) + 'px';
+      btn.style.top = Math.min(Math.max(e.clientY - drag.oy, 0), window.innerHeight - btn.offsetHeight) + 'px';
+      btn.style.bottom = 'auto';
+    });
+    function endDrag(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var moved = drag.moved;
+      drag = null;
+      btn.classList.remove('dragging');
+      if (!moved) return;
+      btn.__dragged = true;
+      setTimeout(function () { btn.__dragged = false; }, 0);
+      var r = btn.getBoundingClientRect();
+      snapTo(r.left + r.width / 2 < window.innerWidth / 2 ? 'left' : 'right', r.top, true);
+    }
+    btn.addEventListener('pointerup', endDrag);
+    btn.addEventListener('pointercancel', endDrag);
+    window.addEventListener('resize', function () { restore(false); });
+    setOn(isOn());
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', build);
+  else build();
+}
+const CUSTOM_WISP = '(' + achromatizeConsole + ')();(' + customWisp + ')();(' + achromatize + ')();(' + achromatizeLogo + ')(' + JSON.stringify(LOGO_D) + ');(' + tabPresets + ')();';
 // Adds the snippet to Achroma's own HTML pages (only files in the build, never proxied sites).
 async function withCustomWisp(res, req, path) {
   if (path === null || req.mode !== 'navigate' || !/\.html?$/i.test(path) || !u.some(b => b['m']['files'][path])) return res;

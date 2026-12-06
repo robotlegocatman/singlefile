@@ -25,6 +25,7 @@ export default {
 
     if (path === '/' && read) return landing(request);
 
+    if (path.startsWith('/a/~w/')) return wisp(request, path.slice(6));
     if (path === '/a') return new Response(null, { status: 307, headers: { location: '/a/' + url.search } });
     if (path.startsWith('/a/')) {
       const rest = path.slice(2);
@@ -45,6 +46,20 @@ export default {
     }));
   }
 };
+
+// Wisp through this site: /a/~w/ is a WebSocket passed straight on to our Wisp server, so a school filter
+// that blocks wisp.moderncentral.net (or WebSockets to it) but allows poop.skin still lets sites load.
+// Achromatize tries this route and the direct one and keeps whichever answers first.
+const WISP = 'https://wisp.moderncentral.net/wisp/';
+function wisp(request, rest) {
+  if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket') {
+    return new Response('This address only takes WebSocket connections.', { status: 426, headers: { upgrade: 'websocket', 'content-type': 'text/plain; charset=utf-8' } });
+  }
+  if (!/^[\w\-\/]*$/.test(rest)) return new Response('Not found', { status: 404 });
+  const headers = new Headers(request.headers);
+  headers.delete('host');
+  return fetch(WISP + rest, { headers });
+}
 
 async function landing(request) {
   for (const src of LANDING) {
