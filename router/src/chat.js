@@ -1,48 +1,84 @@
-/* Lumen's chat server: accounts, live rooms, moderation, and Lux coins + the cosmetics shop, at /~chat/ on every
- * name the router serves.
+/* Lumen's chat server: accounts, channels, roles and permissions, moderation, and Lux coins + the cosmetics
+ * shop, at /~chat/ on every name the router serves.
  *
  * Lumen's chat used to run on a Supabase project that isn't ours, and Lux lived only in each browser (anyone
  * could edit their balance). Now both run here, in one Durable Object (LumenChat) with its own SQLite storage.
  * Lumen's page talks to it through a small client (see "LUMEN CHAT CLIENT" in the lumen repo's LumenProxy/index.html).
+ *
+ * Roles and permissions (like a Discord server)
+ *   Every account has one role. Roles have a rank (higher = more power) and a set of PERMISSIONS. The owner
+ *   (OWNER_IDS) is above every role, has every permission, and nobody can act on them. "member" is the default
+ *   role (rank 0). Nobody can act on someone of their own rank or higher, edit or hand out a role at or above
+ *   their own rank, or grant a permission they don't have.
+ * Channels
+ *   Each has a name, topic, position, slowmode (seconds between messages per person), and the lowest role that
+ *   can see it and the lowest role that can post in it (that role and every role above it). The owner and roles with bypass_slowmode ignore slowmode. DMs (dm_<id>_<id>) and
+ *   the friend-request bus (__lumen_friend_events__) aren't channels and have no slowmode.
  *
  * Accounts                                       (signed-in calls send Authorization: Bearer <token>)
  *   POST /~chat/signup   {username, password}  -> {token, user}
  *   POST /~chat/login    {username, password}  -> {token, user}       (banned accounts get the reason)
  *   POST /~chat/logout
  *   POST /~chat/delete-account {password}       deletes the account and all its messages
- *   GET  /~chat/me                              -> {user}  (user: id, username, role, timeoutUntil)
+ *   GET  /~chat/me                              -> {user}  (id, username, role, rank, perms, timeoutUntil)
  *   GET  /~chat/profile?id=<id> | ?name=<name>  -> {profile} (or null)
+ *   GET  /~chat/server                          -> {channels you can see, roles, permissions, me}
  * Chat
  *   GET  /~chat/messages?channel=<c>&limit=<n>  -> {messages}, oldest first
  *   POST /~chat/messages {channel, content}     -> {message}; also sent live to everyone in the room
- *   POST /~chat/delete-message {id}             your own message, or any message if you're a moderator
+ *   POST /~chat/delete-message {id}             your own message, or anyone's with manage_messages
  *   POST /~chat/ticket   {channel}              -> {ticket}: lets one WebSocket join the room within 30 s
- *   GET  /~chat/ws?ticket=<ticket>              WebSocket: {event:"INSERT", new:<message>} / {event:"DELETE", old:{id}}
- * Moderation (role mod or owner; nobody can act on someone of their own rank or higher)
- *   POST /~chat/mod/timeout {user, minutes, reason}   minutes 0 lifts it        user = username or id
- *   POST /~chat/mod/ban     {user, reason, purge}     purge: also delete all their messages
- *   POST /~chat/mod/unban   {user}
- *   POST /~chat/mod/role    {user, role: "mod"|"user"}   owner only
- *   GET  /~chat/mod/list                         -> {mods, banned, timedOut}
- *   GET  /~chat/mod/log                          -> {log}: the last 200 mod actions
+ *   GET  /~chat/ws?ticket=<ticket>              WebSocket: {event:"INSERT", new} / {event:"DELETE", old:{id}} /
+ *                                               {event:"SERVER"} (channels or roles changed) / {event:"SIGNED_OUT"}
+ * Moderation                                     user = username or id
+ *   POST /~chat/mod/timeout {user, minutes, reason}   timeout_members; minutes 0 lifts it
+ *   POST /~chat/mod/ban     {user, reason, purge}     ban_members; purge also deletes all their messages
+ *   POST /~chat/mod/unban   {user}                    ban_members
+ *   POST /~chat/mod/role    {user, role}              manage_roles: give someone a role ("member" to reset)
+ *   GET  /~chat/mod/list                         -> {staff, banned, timedOut}
+ *   GET  /~chat/mod/members?q=<name>             -> {members}: search accounts
+ *   GET  /~chat/mod/log                          -> {log}: the last 200 mod actions (view_mod_log)
+ * Server settings
+ *   POST /~chat/admin/channels {action: create|update|delete|move, id, name, topic, slowmode, viewRole, postRole, dir}
+ *   POST /~chat/admin/roles    {action: create|update|delete|move, id, name, color, perms, dir}
  * Lux and the shop
  *   GET  /~chat/wallet                           -> {wallet}: lux, lastDailyClaim, owned, equipped, redeemed
  *   POST /~chat/wallet/daily                     +DAILY_LUX once every 24 hours
  *   POST /~chat/wallet/redeem {code}             promo codes (PROMO_CODES below), once per account
  *   POST /~chat/shop/buy   {item}                pays from the balance, then equips it
  *   POST /~chat/shop/equip {category, item}      item null takes it off; {clear: true} takes everything off
- *
- * Rooms: general, gaming, off-topic; dm_<id>_<id> (only those two people); __lumen_friend_events__ (friend
- * requests, which Lumen sends as chat messages). No email is needed. Passwords are stored as PBKDF2 hashes.
- * The owner is set by OWNER_IDS below (an account id from /~chat/me); owners make moderators with mod/role.
  */
 
 import { DurableObject } from 'cloudflare:workers';
 
-// Accounts with the owner role. Add an id here (and push) to make that account an owner.
+// Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
 
-const ROOMS = new Set(['general', 'gaming', 'off-topic']);
+const PERMISSIONS = {
+  manage_channels: 'Create, edit and delete channels; set slowmode',
+  manage_roles: 'Create and edit roles below their own; give members those roles',
+  manage_messages: 'Delete other people’s messages',
+  timeout_members: 'Time people out',
+  ban_members: 'Ban and unban people',
+  bypass_slowmode: 'Ignore slowmode',
+  view_mod_log: 'See the mod log'
+};
+const ALL_PERMS = Object.keys(PERMISSIONS);
+const OWNER_RANK = 1000;
+const DEFAULT_ROLES = [
+  { id: 'admin', name: 'Admin', color: '#ef4444', rank: 20, perms: ALL_PERMS },
+  { id: 'mod', name: 'Mod', color: '#16a34a', rank: 10, perms: ['manage_messages', 'timeout_members', 'ban_members', 'bypass_slowmode', 'view_mod_log'] },
+  { id: 'member', name: 'Member', color: '#a1a1aa', rank: 0, perms: [] }
+];
+const DEFAULT_CHANNELS = [
+  { id: 'general', name: 'general', topic: 'Live community chat' },
+  { id: 'gaming', name: 'gaming', topic: 'Games talk' },
+  { id: 'off-topic', name: 'off-topic', topic: 'Anything else' }
+];
+const SLOWMODE_MAX = 6 * 3600;
+const MAX_CHANNELS = 50;
+const MAX_ROLES = 30;
+
 const FRIEND_BUS = '__lumen_friend_events__';
 const NAME_RE = /^[a-zA-Z0-9._-]{2,24}$/;
 const ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -53,7 +89,6 @@ const MAX_TEXT = 1000;
 const SIGNUPS_PER_HOUR = 20;
 const KEEP_PER_ROOM = 500;
 const PBKDF2_ROUNDS = 100000;
-const RANK = { user: 0, mod: 1, owner: 2 };
 
 // Lux. Prices and categories must match SHOP_CATALOG in Lumen's page (which has the pictures and names).
 const START_LUX = 100;
@@ -118,6 +153,8 @@ function sameHex(a, b) {
   return crypto.subtle.timingSafeEqual(enc.encode(a), enc.encode(b));
 }
 const when = ms => new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+const seconds = s => s >= 3600 ? Math.round(s / 3600) + ' h' : s >= 60 ? Math.round(s / 60) + ' min' : s + ' s';
+const cleanColor = c => /^#[0-9a-f]{6}$/i.test(String(c || '')) ? String(c).toLowerCase() : '#a1a1aa';
 
 export class LumenChat extends DurableObject {
   constructor(ctx, env) {
@@ -135,27 +172,45 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS redeemed (user_id TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (user_id, code));
       CREATE TABLE IF NOT EXISTS mod_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL,
         action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT);
+      CREATE TABLE IF NOT EXISTS roles (id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, rank INTEGER NOT NULL,
+        perms TEXT NOT NULL DEFAULT '[]');
+      CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '',
+        position INTEGER NOT NULL, slowmode INTEGER NOT NULL DEFAULT 0, view_role TEXT NOT NULL DEFAULT 'member',
+        post_role TEXT NOT NULL DEFAULT 'member');
     `);
     this.addColumns('users', {
-      role: "TEXT NOT NULL DEFAULT 'user'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
+      role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'"
     });
-    this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'user'", cosmetics: "TEXT NOT NULL DEFAULT '{}'" });
+    this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'" });
     // One time: clear the accounts and messages made while testing the server, before Lumen used it.
-    if (!this.sql.exec("SELECT 1 FROM meta WHERE k = 'cleared-tests'").toArray().length) {
-      this.sql.exec("DELETE FROM messages; DELETE FROM sessions; DELETE FROM users; INSERT INTO meta (k, v) VALUES ('cleared-tests', '1')");
-    }
+    if (this.once('cleared-tests')) this.sql.exec('DELETE FROM messages; DELETE FROM sessions; DELETE FROM users');
     // One time: remove the three accounts from the browser test of Lumen's chat screen.
-    if (!this.sql.exec("SELECT 1 FROM meta WHERE k = 'cleared-ui-tests'").toArray().length) {
+    if (this.once('cleared-ui-tests')) {
       const ids = "(SELECT id FROM users WHERE name_key IN ('ui_pagetester', 'ui_tester', 'ui_friend'))";
       this.sql.exec(`DELETE FROM messages WHERE user_id IN ${ids}; DELETE FROM sessions WHERE user_id IN ${ids};
-        DELETE FROM users WHERE name_key IN ('ui_pagetester', 'ui_tester', 'ui_friend'); INSERT INTO meta (k, v) VALUES ('cleared-ui-tests', '1')`);
+        DELETE FROM users WHERE name_key IN ('ui_pagetester', 'ui_tester', 'ui_friend')`);
+    }
+    // One time: roles and channels move into tables. The old "user" role is now "member".
+    if (this.once('roles-and-channels')) {
+      for (const r of DEFAULT_ROLES) {
+        this.sql.exec('INSERT OR IGNORE INTO roles (id, name, color, rank, perms) VALUES (?, ?, ?, ?, ?)', r.id, r.name, r.color, r.rank, JSON.stringify(r.perms));
+      }
+      DEFAULT_CHANNELS.forEach((c, i) => this.sql.exec('INSERT OR IGNORE INTO channels (id, name, topic, position) VALUES (?, ?, ?, ?)', c.id, c.name, c.topic, i));
+      this.sql.exec("UPDATE users SET role = 'member' WHERE role = 'user'; UPDATE messages SET role = 'member' WHERE role = 'user'");
     }
     if (OWNER_IDS.length) this.sql.exec(`UPDATE users SET role = 'owner' WHERE id IN (${OWNER_IDS.map(() => '?').join(',')})`, ...OWNER_IDS);
+    this.sql.exec(`UPDATE users SET role = 'member' WHERE role = 'owner' AND id NOT IN (${OWNER_IDS.map(() => '?').join(',') || "''"})`, ...OWNER_IDS);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     this.tickets = new Map();   // ticket -> {user, channel, until}
     this.hits = new Map();      // rate limits: key -> [timestamps]
+  }
+
+  once(key) {
+    if (this.sql.exec('SELECT 1 FROM meta WHERE k = ?', key).toArray().length) return false;
+    this.sql.exec('INSERT INTO meta (k, v) VALUES (?, ?)', key, '1');
+    return true;
   }
 
   addColumns(table, cols) {
@@ -187,6 +242,7 @@ export class LumenChat extends DurableObject {
       const user = await this.who(request);
       if (!user) return fail('Sign in first.', 401);
       if (user.banned) return fail('This account is banned' + (user.ban_reason ? ': ' + user.ban_reason : '.'), 401);
+      this.dress(user);
 
       if (POST && route === 'logout') {
         this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', await sha256(this.bearer(request)));
@@ -195,21 +251,23 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'delete-account') return await this.deleteAccount(user, await this.body(request));
       if (GET && route === 'me') return json({ user: this.public(user) });
       if (GET && route === 'profile') return this.profile(url);
+      if (GET && route === 'server') return json(this.serverInfo(user));
       if (GET && route === 'messages') return this.history(user, url);
       if (POST && route === 'messages') return this.post(user, await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
       if (POST && route === 'ticket') return this.ticket(user, await this.body(request));
 
-      if (route.startsWith('mod/')) {
-        if (RANK[user.role] < RANK.mod) return fail('Only moderators can do that.', 403);
-        const what = route.slice(4);
-        if (GET && what === 'list') return this.modList();
-        if (GET && what === 'log') return json({ log: this.sql.exec('SELECT at, actor, action, target, detail FROM mod_log ORDER BY id DESC LIMIT 200').toArray() });
+      if (route.startsWith('mod/') || route.startsWith('admin/')) {
         const body = POST ? await this.body(request) : {};
-        if (POST && what === 'timeout') return this.timeout(user, body);
-        if (POST && what === 'ban') return this.ban(user, body);
-        if (POST && what === 'unban') return this.unban(user, body);
-        if (POST && what === 'role') return this.setRole(user, body);
+        if (GET && route === 'mod/list') return this.need(user, null) || this.modList();
+        if (GET && route === 'mod/members') return this.need(user, null) || this.members(url);
+        if (GET && route === 'mod/log') return this.need(user, 'view_mod_log') || json({ log: this.sql.exec('SELECT at, actor, action, target, detail FROM mod_log ORDER BY id DESC LIMIT 200').toArray() });
+        if (POST && route === 'mod/timeout') return this.need(user, 'timeout_members') || this.timeout(user, body);
+        if (POST && route === 'mod/ban') return this.need(user, 'ban_members') || this.ban(user, body);
+        if (POST && route === 'mod/unban') return this.need(user, 'ban_members') || this.unban(user, body);
+        if (POST && route === 'mod/role') return this.need(user, 'manage_roles') || this.assignRole(user, body);
+        if (POST && route === 'admin/channels') return this.need(user, 'manage_channels') || this.editChannels(user, body);
+        if (POST && route === 'admin/roles') return this.need(user, 'manage_roles') || this.editRoles(user, body);
         return fail('Not found', 404);
       }
 
@@ -244,16 +302,208 @@ export class LumenChat extends DurableObject {
     ).toArray()[0] || null;
   }
 
+  // Roles --------------------------------------------------------------------------------------------------
+
+  roles() {
+    const map = new Map(this.sql.exec('SELECT * FROM roles').toArray().map(r => {
+      let perms = []; try { perms = JSON.parse(r.perms); } catch (e) {}
+      return [r.id, { id: r.id, name: r.name, color: r.color, rank: r.rank, perms: perms.filter(p => PERMISSIONS[p]) }];
+    }));
+    return map;
+  }
+
+  roleOf(roleId, roles = this.roles()) {
+    if (roleId === 'owner') return { id: 'owner', name: 'Owner', color: '#f59e0b', rank: OWNER_RANK, perms: ALL_PERMS };
+    return roles.get(roleId) || roles.get('member') || { id: 'member', name: 'Member', color: '#a1a1aa', rank: 0, perms: [] };
+  }
+
+  // Adds rank and perms to a user row.
+  dress(user, roles) {
+    const r = this.roleOf(user.role, roles);
+    user.role = r.id; user.rank = r.rank; user.perms = r.perms;
+    return user;
+  }
+
+  can(user, perm) { return user.role === 'owner' || user.perms.includes(perm); }
+  isStaff(user) { return user.role === 'owner' || user.perms.some(p => p !== 'bypass_slowmode'); }
+
+  // A refusal Response, or null when allowed. perm null: any staff permission.
+  need(user, perm) {
+    if (perm ? this.can(user, perm) : this.isStaff(user)) return null;
+    return fail('You don’t have permission to do that.', 403);
+  }
+
   public(u) {
-    const out = { id: u.id, username: u.name, role: u.role || 'user' };
+    const out = { id: u.id, username: u.name, role: u.role, rank: u.rank, perms: u.role === 'owner' ? ALL_PERMS : u.perms };
     if (u.timeout_until > Date.now()) { out.timeoutUntil = u.timeout_until; out.timeoutReason = u.timeout_reason || ''; }
     return out;
   }
 
+  serverInfo(user) {
+    const roles = [this.roleOf('owner'), ...[...this.roles().values()].sort((a, b) => b.rank - a.rank)];
+    return {
+      channels: this.channels().filter(c => c.viewRank <= user.rank).map(c => ({ ...c, canPost: c.postRank <= user.rank })),
+      roles,
+      permissions: PERMISSIONS,
+      me: this.public(user)
+    };
+  }
+
+  // Changes to channels or roles: every open page reloads its channel list and badges.
+  announceServer() { this.broadcastAll({ event: 'SERVER' }); }
+
+  editRoles(actor, body) {
+    const roles = this.roles();
+    const action = body.action;
+    const perms = Array.isArray(body.perms) ? [...new Set(body.perms.filter(p => PERMISSIONS[p]))] : null;
+    if (perms && actor.role !== 'owner' && perms.some(p => !actor.perms.includes(p))) return fail('You can’t give a role a permission you don’t have.', 403);
+    const name = String(body.name || '').trim().slice(0, 24);
+
+    if (action === 'create') {
+      if (!name) return fail('Give the role a name.');
+      if (roles.size >= MAX_ROLES) return fail('That’s the most roles a server can have.');
+      // New roles go just above Member, below everything else; move them up after.
+      const id = 'r_' + crypto.randomUUID().slice(0, 8);
+      this.sql.exec('UPDATE roles SET rank = rank + 1 WHERE rank >= 1');
+      this.sql.exec('INSERT INTO roles (id, name, color, rank, perms) VALUES (?, ?, ?, 1, ?)', id, name, cleanColor(body.color), JSON.stringify(perms || []));
+      this.log(actor, 'create role', name, '');
+      this.announceServer();
+      return json({ ok: true, id, message: 'Role ' + name + ' created.' });
+    }
+
+    const role = roles.get(String(body.id || ''));
+    if (!role) return fail('No such role.', 404);
+    if (actor.role !== 'owner' && role.rank >= actor.rank) return fail('You can only change roles below your own.', 403);
+
+    if (action === 'update') {
+      this.sql.exec('UPDATE roles SET name = ?, color = ?, perms = ? WHERE id = ?',
+        role.id === 'member' ? role.name : (name || role.name), cleanColor(body.color || role.color), JSON.stringify(perms || role.perms), role.id);
+      this.log(actor, 'edit role', name || role.name, perms ? perms.join(', ') : '');
+      this.announceServer();
+      return json({ ok: true, message: 'Saved ' + (name || role.name) + '.' });
+    }
+    if (action === 'delete') {
+      if (role.id === 'member') return fail('Member is the default role and can’t be deleted.');
+      const above = [...roles.values()].filter(r => r.rank > role.rank).sort((a, b) => a.rank - b.rank)[0];
+      this.sql.exec("UPDATE users SET role = 'member' WHERE role = ?", role.id);
+      this.sql.exec('UPDATE channels SET view_role = ? WHERE view_role = ?', above ? above.id : 'owner', role.id);
+      this.sql.exec('UPDATE channels SET post_role = ? WHERE post_role = ?', above ? above.id : 'owner', role.id);
+      this.sql.exec('DELETE FROM roles WHERE id = ?', role.id);
+      this.log(actor, 'delete role', role.name, '');
+      this.announceServer();
+      return json({ ok: true, message: 'Deleted ' + role.name + '; its people are Members now.' });
+    }
+    if (action === 'move') {
+      if (role.id === 'member') return fail('Member always stays at the bottom.');
+      const sorted = [...roles.values()].filter(r => r.id !== 'member').sort((a, b) => a.rank - b.rank);
+      const i = sorted.findIndex(r => r.id === role.id), j = body.dir === 'up' ? i + 1 : i - 1;
+      const other = sorted[j];
+      if (!other) return json({ ok: true });
+      if (actor.role !== 'owner' && other.rank >= actor.rank) return fail('You can’t move a role above your own.', 403);
+      this.sql.exec('UPDATE roles SET rank = ? WHERE id = ?', other.rank, role.id);
+      this.sql.exec('UPDATE roles SET rank = ? WHERE id = ?', role.rank, other.id);
+      this.announceServer();
+      return json({ ok: true });
+    }
+    return fail('Unknown action.');
+  }
+
+  assignRole(actor, body) {
+    const roles = this.roles();
+    const roleId = body.role === 'user' ? 'member' : String(body.role || '');
+    const role = roles.get(roleId);
+    if (!role) return fail('No such role.', 404);
+    if (actor.role !== 'owner' && role.rank >= actor.rank) return fail('You can only give roles below your own.', 403);
+    const t = this.target(actor, body.user);
+    this.sql.exec('UPDATE users SET role = ? WHERE id = ?', role.id, t.id);
+    this.log(actor, 'set role', t.name, role.name);
+    this.announceServer(); // their page picks up the new role (and any channels it opens)
+    return json({ ok: true, message: t.name + ' is now ' + role.name + '.' });
+  }
+
+  // Channels -----------------------------------------------------------------------------------------------
+
+  channels(roles = this.roles()) {
+    return this.sql.exec('SELECT * FROM channels ORDER BY position, id').toArray().map(c => this.channel(c, roles));
+  }
+
+  // The lowest role that can see / post: the role, or if it's gone, the owner only.
+  channel(c, roles = this.roles()) {
+    const rank = id => id === 'owner' ? OWNER_RANK : roles.has(id) ? roles.get(id).rank : OWNER_RANK;
+    return { id: c.id, name: c.name, topic: c.topic, position: c.position, slowmode: c.slowmode,
+      viewRole: c.view_role, postRole: c.post_role, viewRank: rank(c.view_role), postRank: rank(c.post_role) };
+  }
+
+  editChannels(actor, body) {
+    const list = this.channels();
+    const action = body.action;
+    const name = String(body.name || '').trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+    const topic = String(body.topic == null ? '' : body.topic).trim().slice(0, 120);
+    const slowmode = Math.max(0, Math.min(SLOWMODE_MAX, Math.round(Number(body.slowmode) || 0)));
+    const roles = this.roles();
+    const roleIn = (v, old) => { v = v == null ? old : String(v); return v === 'owner' || roles.has(v) ? v : 'member'; };
+
+    if (action === 'create') {
+      if (!name) return fail('Channel names can use letters, numbers, - and _.');
+      if (list.length >= MAX_CHANNELS) return fail('That’s the most channels a server can have.');
+      // Ids starting dm_ or __ belong to DMs and the friend bus.
+      const base = /^(dm_|__)/.test(name) ? 'c-' + name : name;
+      let id = base, n = 2;
+      while (list.some(c => c.id === id)) id = base + '-' + n++;
+      this.sql.exec('INSERT INTO channels (id, name, topic, position, slowmode, view_role, post_role) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        id, name, topic, list.length ? Math.max(...list.map(c => c.position)) + 1 : 0, slowmode, roleIn(body.viewRole, 'member'), roleIn(body.postRole, 'member'));
+      this.log(actor, 'create channel', '#' + name, '');
+      this.announceServer();
+      return json({ ok: true, id, message: '#' + name + ' created.' });
+    }
+
+    const ch = list.find(c => c.id === String(body.id || ''));
+    if (!ch) return fail('No such channel.', 404);
+    if (action === 'update') {
+      this.sql.exec('UPDATE channels SET name = ?, topic = ?, slowmode = ?, view_role = ?, post_role = ? WHERE id = ?',
+        name || ch.name, body.topic == null ? ch.topic : topic, body.slowmode == null ? ch.slowmode : slowmode,
+        roleIn(body.viewRole, ch.viewRole), roleIn(body.postRole, ch.postRole), ch.id);
+      this.log(actor, 'edit channel', '#' + (name || ch.name), (slowmode ? 'slowmode ' + seconds(slowmode) : 'no slowmode'));
+      this.announceServer();
+      return json({ ok: true, message: 'Saved #' + (name || ch.name) + '.' });
+    }
+    if (action === 'delete') {
+      if (list.length <= 1) return fail('Keep at least one channel.');
+      this.sql.exec('DELETE FROM messages WHERE channel = ?', ch.id);
+      this.sql.exec('DELETE FROM channels WHERE id = ?', ch.id);
+      this.log(actor, 'delete channel', '#' + ch.name, '');
+      this.announceServer();
+      return json({ ok: true, message: '#' + ch.name + ' deleted.' });
+    }
+    if (action === 'move') {
+      const i = list.findIndex(c => c.id === ch.id), j = body.dir === 'up' ? i - 1 : i + 1;
+      if (!list[j]) return json({ ok: true });
+      list.splice(j, 0, list.splice(i, 1)[0]);
+      list.forEach((c, k) => this.sql.exec('UPDATE channels SET position = ? WHERE id = ?', k, c.id));
+      this.announceServer();
+      return json({ ok: true });
+    }
+    return fail('Unknown action.');
+  }
+
+  // Who may use a room: a channel they can see, their own DMs, or the friend-request bus.
+  room(user, channelId) {
+    channelId = String(channelId || '');
+    if (channelId === FRIEND_BUS) return { id: FRIEND_BUS, special: true };
+    const dm = DM_RE.exec(channelId);
+    if (dm) return (dm[1] === user.id || dm[2] === user.id) ? { id: channelId, special: true } : null;
+    const row = this.sql.exec('SELECT * FROM channels WHERE id = ?', channelId).toArray()[0];
+    const c = row && this.channel(row);
+    if (!c || c.viewRank > user.rank) return null;
+    return c;
+  }
+
+  // Accounts -----------------------------------------------------------------------------------------------
+
   async startSession(user) {
     const token = randomToken();
     this.sql.exec('INSERT INTO sessions (token_hash, user_id, created) VALUES (?, ?, ?)', await sha256(token), user.id, Date.now());
-    return json({ token, user: this.public(user) });
+    return json({ token, user: this.public(this.dress(user)) });
   }
 
   async signup(body, ip) {
@@ -267,7 +517,7 @@ export class LumenChat extends DurableObject {
     const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
     const now = Date.now();
     const id = crypto.randomUUID();
-    const role = OWNER_IDS.includes(id) ? 'owner' : 'user';
+    const role = OWNER_IDS.includes(id) ? 'owner' : 'member';
     // New accounts start with START_LUX; like before, the first daily reward comes a day later.
     this.sql.exec('INSERT INTO users (id, name, name_key, salt, hash, created, role, lux, last_daily) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       id, name, key, salt, await pbkdf2(password, salt), now, role, START_LUX, now);
@@ -307,55 +557,54 @@ export class LumenChat extends DurableObject {
     return json({ profile: row ? { id: row.id, username: row.name, role: row.role } : null });
   }
 
-  // Who may use a room: everyone signed in, except DMs (only the two people in them).
-  room(user, channel) {
-    channel = String(channel || '');
-    if (ROOMS.has(channel) || channel === FRIEND_BUS) return channel;
-    const dm = DM_RE.exec(channel);
-    if (dm && (dm[1] === user.id || dm[2] === user.id)) return channel;
-    return null;
-  }
+  // Messages -----------------------------------------------------------------------------------------------
 
   history(user, url) {
-    const channel = this.room(user, url.searchParams.get('channel'));
-    if (!channel) return fail('You can’t open that room.', 403);
+    const room = this.room(user, url.searchParams.get('channel'));
+    if (!room) return fail('You can’t open that channel.', 403);
     const limit = Math.max(1, Math.min(200, parseInt(url.searchParams.get('limit'), 10) || 100));
     const rows = this.sql.exec(
-      'SELECT * FROM (SELECT * FROM messages WHERE channel = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC', channel, limit
+      'SELECT * FROM (SELECT * FROM messages WHERE channel = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC', room.id, limit
     ).toArray();
     return json({ messages: rows.map(row) });
   }
 
   post(user, body) {
-    const channel = this.room(user, body.channel);
-    if (!channel) return fail('You can’t post in that room.', 403);
+    const room = this.room(user, body.channel);
+    if (!room) return fail('You can’t post in that channel.', 403);
     if (body.type && body.type !== 'text') return fail('Video parties aren’t available yet.', 400);
     if (user.timeout_until > Date.now()) {
       return fail('You’re timed out until ' + when(user.timeout_until) + (user.timeout_reason ? ' (' + user.timeout_reason + ')' : '') + '.', 403);
     }
+    if (!room.special && room.postRank > user.rank) return fail('Only some roles can post in #' + room.name + '.', 403);
     const content = String(body.content || '').trim();
     if (!content) return fail('Type a message first.');
     if (content.length > MAX_TEXT) return fail('Messages can be at most ' + MAX_TEXT + ' characters.');
-    if (channel === FRIEND_BUS) {
+    if (room.id === FRIEND_BUS) {
       // Friend requests: only about yourself.
       let p;
       try { p = JSON.parse(content); } catch (e) { return fail('Bad friend request.'); }
       if (!p || p.from_id !== user.id || p.from_username !== user.name || !['friend_request', 'friend_accept'].includes(p.event)
         || typeof p.to_id !== 'string' || !IS_ID.test(p.to_id)) return fail('Bad friend request.');
     }
-    if (this.limited('msg:' + user.id, 8, 10e3)) return fail('You’re sending messages too fast. Slow down a little.', 429);
+    if (!room.special && room.slowmode > 0 && !this.can(user, 'bypass_slowmode')) {
+      const last = this.sql.exec('SELECT created FROM messages WHERE channel = ? AND user_id = ? ORDER BY id DESC LIMIT 1', room.id, user.id).toArray()[0];
+      const wait = last ? Math.ceil((last.created + room.slowmode * 1000 - Date.now()) / 1000) : 0;
+      if (wait > 0) return fail('Slowmode is on in #' + room.name + ' (' + seconds(room.slowmode) + '). Wait ' + seconds(wait) + '.', 429);
+    }
+    if (user.role !== 'owner' && this.limited('msg:' + user.id, 8, 10e3)) return fail('You’re sending messages too fast. Slow down a little.', 429);
 
     const saved = this.sql.exec(
       'INSERT INTO messages (channel, user_id, username, content, type, created, role, cosmetics) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
-      channel, user.id, user.name, content, 'text', Date.now(), user.role || 'user', user.equipped || '{}'
+      room.id, user.id, user.name, content, 'text', Date.now(), user.role, user.equipped || '{}'
     ).toArray()[0];
     // Keep each room to its latest KEEP_PER_ROOM messages.
     if (saved.id % 50 === 0) {
       this.sql.exec('DELETE FROM messages WHERE channel = ? AND id <= (SELECT id FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1 OFFSET ?)',
-        channel, channel, KEEP_PER_ROOM);
+        room.id, room.id, KEEP_PER_ROOM);
     }
     const message = row(saved);
-    this.broadcast(channel, { event: 'INSERT', new: message });
+    this.broadcast(room.id, { event: 'INSERT', new: message });
     return json({ message });
   }
 
@@ -364,14 +613,19 @@ export class LumenChat extends DurableObject {
     for (const ws of this.ctx.getWebSockets(channel)) { try { ws.send(live); } catch (e) {} }
   }
 
+  broadcastAll(payload) {
+    const live = JSON.stringify(payload);
+    for (const ws of this.ctx.getWebSockets()) { try { ws.send(live); } catch (e) {} }
+  }
+
   deleteMessage(user, body) {
     const msg = this.sql.exec('SELECT m.id, m.channel, m.user_id, m.username, m.content, u.role AS author_role FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.id = ?',
       Number(body.id) || 0).toArray()[0];
     if (!msg) return fail('That message is already gone.', 404);
     const own = msg.user_id === user.id;
     if (!own) {
-      if (RANK[user.role] < RANK.mod) return fail('You can only delete your own messages.', 403);
-      if (RANK[msg.author_role || 'user'] >= RANK[user.role]) return fail('You can’t delete messages from someone of your rank or higher.', 403);
+      if (!this.can(user, 'manage_messages')) return fail('You can only delete your own messages.', 403);
+      if (this.roleOf(msg.author_role || 'member').rank >= user.rank) return fail('You can’t delete messages from someone of your rank or higher.', 403);
       this.log(user, 'delete message', msg.username, '#' + msg.channel + ': ' + msg.content.slice(0, 200));
     }
     this.sql.exec('DELETE FROM messages WHERE id = ?', msg.id);
@@ -395,7 +649,8 @@ export class LumenChat extends DurableObject {
       : this.sql.exec('SELECT id, name, role, banned FROM users WHERE name_key = ?', ref.toLowerCase()).toArray()[0];
     if (!t) throw oops('No user called "' + ref + '".', 404);
     if (t.id === actor.id) throw oops('You can’t do that to yourself.', 400);
-    if (RANK[t.role] >= RANK[actor.role]) throw oops(t.name + ' is ' + (t.role === 'owner' ? 'an owner' : 'a moderator') + '; you can’t do that to them.', 403);
+    const r = this.roleOf(t.role);
+    if (r.rank >= actor.rank) throw oops(t.name + ' is ' + (r.id === 'owner' ? 'an owner' : r.name) + ', at or above your rank; you can’t do that to them.', 403);
     return t;
   }
 
@@ -437,23 +692,30 @@ export class LumenChat extends DurableObject {
     return json({ ok: true, message: t.name + ' is unbanned.' });
   }
 
-  setRole(actor, body) {
-    if (actor.role !== 'owner') return fail('Only the owner can add or remove moderators.', 403);
-    const role = body.role === 'mod' ? 'mod' : 'user';
-    const t = this.target(actor, body.user);
-    this.sql.exec('UPDATE users SET role = ? WHERE id = ?', role, t.id);
-    this.log(actor, role === 'mod' ? 'make moderator' : 'remove moderator', t.name, '');
-    return json({ ok: true, message: role === 'mod' ? t.name + ' is now a moderator.' : t.name + ' is no longer a moderator.' });
-  }
-
   modList() {
     const now = Date.now();
+    const roles = this.roles();
     return json({
-      mods: this.sql.exec("SELECT name, role FROM users WHERE role IN ('mod', 'owner') ORDER BY role DESC, name_key").toArray().map(r => ({ username: r.name, role: r.role })),
+      staff: this.sql.exec("SELECT name, role FROM users WHERE role != 'member'").toArray()
+        .map(r => ({ username: r.name, role: this.roleOf(r.role, roles).name, rank: this.roleOf(r.role, roles).rank }))
+        .sort((a, b) => b.rank - a.rank),
       banned: this.sql.exec('SELECT name, ban_reason FROM users WHERE banned = 1 ORDER BY name_key').toArray().map(r => ({ username: r.name, reason: r.ban_reason || '' })),
       timedOut: this.sql.exec('SELECT name, timeout_until, timeout_reason FROM users WHERE timeout_until > ? ORDER BY timeout_until', now).toArray()
         .map(r => ({ username: r.name, until: r.timeout_until, reason: r.timeout_reason || '' }))
     });
+  }
+
+  members(url) {
+    // Names can contain _ (a LIKE wildcard), so escape it and % rather than drop them.
+    const q = String(url.searchParams.get('q') || '').trim().toLowerCase().replace(/[!%_]/g, c => '!' + c);
+    const rows = this.sql.exec(
+      "SELECT id, name, role, banned, timeout_until FROM users WHERE name_key LIKE ? ESCAPE '!' ORDER BY name_key LIMIT 30", q + '%'
+    ).toArray();
+    const roles = this.roles(), now = Date.now();
+    return json({ members: rows.map(r => ({
+      id: r.id, username: r.name, role: this.roleOf(r.role, roles).id, roleName: this.roleOf(r.role, roles).name,
+      rank: this.roleOf(r.role, roles).rank, banned: !!r.banned, timeoutUntil: r.timeout_until > now ? r.timeout_until : 0
+    })) });
   }
 
   // Lux and the shop -----------------------------------------------------------------------------------------
@@ -543,12 +805,12 @@ export class LumenChat extends DurableObject {
 
   // WebSockets can't send an Authorization header, so the page first asks for a one-time ticket.
   ticket(user, body) {
-    const channel = this.room(user, body.channel);
-    if (!channel) return fail('You can’t open that room.', 403);
+    const room = this.room(user, body.channel);
+    if (!room) return fail('You can’t open that channel.', 403);
     const now = Date.now();
     for (const [k, t] of this.tickets) if (t.until < now) this.tickets.delete(k);
     const ticket = randomToken();
-    this.tickets.set(ticket, { user: user.id, channel, until: now + 30e3 });
+    this.tickets.set(ticket, { user: user.id, channel: room.id, until: now + 30e3 });
     return json({ ticket });
   }
 
@@ -574,6 +836,6 @@ function row(r) {
   try { cosmetics = JSON.parse(r.cosmetics || '{}'); } catch (e) {}
   return {
     id: r.id, channel: r.channel, user_id: r.user_id, username: r.username, content: r.content,
-    type: r.type, party_id: null, created_at: new Date(r.created).toISOString(), role: r.role || 'user', cosmetics
+    type: r.type, party_id: null, created_at: new Date(r.created).toISOString(), role: r.role || 'member', cosmetics
   };
 }
