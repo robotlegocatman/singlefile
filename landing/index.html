@@ -140,6 +140,14 @@
   .open svg { width: 16px; height: 16px; color: var(--accent); transition: transform .25s cubic-bezier(.2, .8, .2, 1); }
   .choice:hover .open svg, .choice:focus-visible .open svg { transform: translateX(4px); }
 
+  /* Latest GitHub commit of each repo, like Achromatize's home corner. */
+  .build {
+    margin-left: auto;
+    font: 500 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--faint); letter-spacing: .02em;
+    opacity: 0; transition: opacity .3s;
+  }
+  .build.ready { opacity: 1; }
   .actions { margin-top: 24px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
   .cloak {
     display: inline-flex; align-items: center; gap: 9px;
@@ -200,9 +208,19 @@
       </div>
       <div class="name">Lumen</div>
       <p class="desc">Fast web proxy with a big games library.</p>
+      <ul class="perks">
+        <li>Two proxy engines: Scramjet (plays YouTube, even in Safari on iPhone) and Ultraviolet as a backup</li>
+        <li>Pick your own Wisp server</li>
+        <li>GN-Math games library</li>
+        <li>AI hub: open any AI site through the proxy</li>
+        <li>Community chat with accounts and a Lux cosmetics shop</li>
+        <li>Wallpapers, Live OS video backgrounds and your own pictures</li>
+        <li>Tab cloaking, about:blank and a Low Detail Mode</li>
+      </ul>
       <div class="tags"><span>Proxy</span><span>Games</span><span>AI</span></div>
       <div class="open">Open Lumen
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        <span class="build" data-repo="lumen" title="Latest robotlegocatman/lumen commit on GitHub"></span>
       </div>
     </a>
 
@@ -226,6 +244,7 @@
       <div class="tags"><span>AI</span><span>Games</span><span>Movies</span><span>Music</span><span>Roblox</span></div>
       <div class="open">Open Achromatize
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        <span class="build" data-repo="achromatize" title="Latest robotlegocatman/singlefile commit on GitHub"></span>
       </div>
     </a>
   </nav>
@@ -247,6 +266,20 @@
     if (e.target && /^(input|textarea|button)$/i.test(e.target.nodeName)) return;
     var link = document.querySelectorAll('.choice')[e.key === '1' ? 0 : e.key === '2' ? 1 : -1];
     if (link) location.href = link.href;
+  });
+
+  // Each card's bottom-right corner: the latest commit of its GitHub repo (robotlegocatman/lumen and
+  // robotlegocatman/singlefile), read through this site (/a/~build) so it shows where GitHub is blocked.
+  document.querySelectorAll('.build[data-repo]').forEach(function (el) {
+    fetch('/a/~build?repo=' + el.getAttribute('data-repo'), { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (!j || !/^[0-9a-f]{40}$/.test(j.sha)) return;
+        el.textContent = j.sha.slice(0, 7);
+        el.title = 'Latest ' + j.repo + ' commit on GitHub: ' + j.sha;
+        el.classList.add('ready');
+      })
+      .catch(function () {});
   });
 
   // About:blank cloak (like Lumen's): opens a new about:blank tab that shows this site in a full-screen

@@ -1000,8 +1000,9 @@ const CUSTOM_WISP = '(' + noAds + ')();(' + achromatizeConsole + ')();(' + lumen
 // araplhn.org, directyp.org, budgetezy.org, demper.org, ardance.org, viiukuhe.com...) and opens one in a new
 // tab on the next click. This drops that script (and any script loaded from those ad hosts) from Achroma's
 // documents before they're served. noAds() above also blocks any pop-up to them that still gets through.
-const AD_SCRIPT = /martlink|smart:(?:frame|blocked)|\.(?:org|com)\/4\/[0-9a-f]{6}|\/dc\/\?blockID=/i;
-const AD_HOSTS = /(^|\.)(arwf\.org|araplhn\.org|directyp\.org|budgetezy\.org|demper\.org|ardance\.org|viiukuhe\.com)$/i;
+// Google Analytics / Tag Manager (Achroma's tracking: the GTM loader, gtag.js and its config) goes too.
+const AD_SCRIPT = /martlink|smart:(?:frame|blocked)|\.(?:org|com)\/4\/[0-9a-f]{6}|\/dc\/\?blockID=|googletagmanager\.com\/gtm\.js|\bgtag\('(?:js|config)'/i;
+const AD_HOSTS = /(^|\.)(arwf\.org|araplhn\.org|directyp\.org|budgetezy\.org|demper\.org|ardance\.org|viiukuhe\.com|googletagmanager\.com|google-analytics\.com)$/i;
 function stripAds(text) {
   return text.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (all, attrs, body) => {
     const src = /\bsrc\s*=\s*["']([^"']+)/i.exec(attrs);

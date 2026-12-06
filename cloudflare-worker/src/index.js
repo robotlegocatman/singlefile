@@ -196,26 +196,31 @@ async function icon(request, token) {
   });
 }
 
-// /~build: the latest commit of robotlegocatman/singlefile (Achromatize itself) on GitHub, for the home page's corner. Read from git's own
-// ref list (no API rate limit), with the GitHub API as a backup.
-async function buildInfo() {
+// /~build[?repo=achromatize|lumen]: the latest commit of robotlegocatman/singlefile (Achromatize itself, the default)
+// or robotlegocatman/lumen on GitHub, for Achromatize's home corner and the landing page's cards. Read from git's
+// own ref list (no API rate limit), with the GitHub API as a backup. Only these two repos.
+const BUILD_REPOS = { achromatize: 'robotlegocatman/singlefile', lumen: 'robotlegocatman/lumen' };
+async function buildInfo(request) {
+  const name = new URL(request.url).searchParams.get('repo') || 'achromatize';
+  const repo = BUILD_REPOS[name];
+  if (!repo) return new Response(JSON.stringify({ error: 'unknown repo' }), { status: 404, headers: { 'content-type': 'application/json' } });
   let sha = null;
   try {
-    const r = await fetch('https://github.com/robotlegocatman/singlefile.git/info/refs?service=git-upload-pack', {
+    const r = await fetch('https://github.com/' + repo + '.git/info/refs?service=git-upload-pack', {
       headers: { 'user-agent': 'git/2.47.0' }, cf: { cacheTtl: 120, cacheEverything: true }
     });
     if (r.ok) { const m = (await r.text()).match(/([0-9a-f]{40}) refs\/heads\/main\n/); if (m) sha = m[1]; }
   } catch (err) { /* try the API */ }
   if (!sha) {
     try {
-      const r = await fetch('https://api.github.com/repos/robotlegocatman/singlefile/commits/main', {
+      const r = await fetch('https://api.github.com/repos/' + repo + '/commits/main', {
         headers: { 'user-agent': 'achromatize', accept: 'application/vnd.github.sha' }, cf: { cacheTtl: 120, cacheEverything: true }
       });
       if (r.ok) { const t = (await r.text()).trim(); if (/^[0-9a-f]{40}$/.test(t)) sha = t; }
     } catch (err) { /* give up */ }
   }
   if (!sha) return new Response(JSON.stringify({ error: 'GitHub unreachable' }), { status: 502, headers: { 'content-type': 'application/json' } });
-  return new Response(JSON.stringify({ sha }), { headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=120' } });
+  return new Response(JSON.stringify({ sha, repo }), { headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=120' } });
 }
 
 async function outside(request, token) {
@@ -342,7 +347,7 @@ export default {
     if (p.startsWith('/~x/')) return outside(request, p.slice(4));
     if (p === '/~ai/chat') return aiChat(request, env, ctx);
     if (p.startsWith('/~i/')) return icon(request, p.slice(4));
-    if (p === '/~build') return buildInfo();
+    if (p === '/~build') return buildInfo(request);
     if (p.startsWith('/~w/')) {
       const rest = p.slice(4);
       if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket' || !/^[\w\-\/]*$/.test(rest)) {
