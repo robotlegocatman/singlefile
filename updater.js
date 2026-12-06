@@ -724,7 +724,9 @@ function lumenTheme() {
   var xmas = season === 'christmas' || (season !== 'off' && (now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() === 1)));
   // Achroma rewrites the root's class list, so the theme classes are put back whenever they go missing.
   function mark() {
-    var els = [document.documentElement, document.querySelector('html')];
+    // In app.svg the page's <html> sits inside an outer <svg>; mark it and everything above it.
+    var els = [document.documentElement];
+    for (var p = document.querySelector('html'); p; p = p.parentElement) if (els.indexOf(p) < 0) els.push(p);
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       if (!el) continue;
