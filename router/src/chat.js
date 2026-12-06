@@ -49,6 +49,8 @@ const ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const DM_RE = new RegExp('^dm_(' + ID_RE + ')_(' + ID_RE + ')$');
 const IS_ID = new RegExp('^' + ID_RE + '$');
 const MAX_TEXT = 1000;
+// New accounts per internet connection per hour. A whole school often shares one connection, so not too low.
+const SIGNUPS_PER_HOUR = 20;
 const KEEP_PER_ROOM = 500;
 const PBKDF2_ROUNDS = 100000;
 const RANK = { user: 0, mod: 1, owner: 2 };
@@ -259,7 +261,7 @@ export class LumenChat extends DurableObject {
     const password = String(body.password || '');
     if (!NAME_RE.test(name)) return fail('Username must be 2–24 characters (letters, numbers, _, -, .).');
     if (password.length < 6 || password.length > 200) return fail('Password must be at least 6 characters.');
-    if (this.limited('signup:' + ip, 5, 3600e3)) return fail('Too many new accounts from here. Try again later.', 429);
+    if (this.limited('signup:' + ip, SIGNUPS_PER_HOUR, 3600e3)) return fail('Too many new accounts from here. Try again later.', 429);
     const key = name.toLowerCase();
     if (this.sql.exec('SELECT 1 FROM users WHERE name_key = ?', key).toArray().length) return fail('That username is already taken.', 409);
     const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
