@@ -7,6 +7,7 @@
  *   POST /~chat/signup   {username, password}  -> {token, user}
  *   POST /~chat/login    {username, password}  -> {token, user}
  *   POST /~chat/logout                          (Authorization: Bearer <token>)
+ *   POST /~chat/delete-account {password}       deletes the account and all its messages
  *   GET  /~chat/me                              -> {user}
  *   GET  /~chat/profile?id=<id> | ?name=<name>  -> {profile} (or null)
  *   GET  /~chat/messages?channel=<c>&limit=<n>  -> {messages}, oldest first
@@ -112,6 +113,7 @@ export class LumenChat extends DurableObject {
         this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', await sha256(this.bearer(request)));
         return json({ ok: true });
       }
+      if (request.method === 'POST' && route === 'delete-account') return await this.deleteAccount(user, await this.body(request));
       if (request.method === 'GET' && route === 'me') return json({ user: this.public(user) });
       if (request.method === 'GET' && route === 'profile') return this.profile(url);
       if (request.method === 'GET' && route === 'messages') return this.history(user, url);
@@ -177,6 +179,16 @@ export class LumenChat extends DurableObject {
     const got = await pbkdf2(password, row ? row.salt : '00'.repeat(16));
     if (!row || !sameHex(got, row.hash)) return fail('Invalid username or password.', 401);
     return this.startSession(row);
+  }
+
+  // Deletes the account, its sign-ins and every message it posted. Needs the password again.
+  async deleteAccount(user, body) {
+    const row = this.sql.exec('SELECT salt, hash FROM users WHERE id = ?', user.id).toArray()[0];
+    if (!row || !sameHex(await pbkdf2(String(body.password || ''), row.salt), row.hash)) return fail('Wrong password.', 403);
+    this.sql.exec('DELETE FROM messages WHERE user_id = ?', user.id);
+    this.sql.exec('DELETE FROM sessions WHERE user_id = ?', user.id);
+    this.sql.exec('DELETE FROM users WHERE id = ?', user.id);
+    return json({ ok: true });
   }
 
   profile(url) {
