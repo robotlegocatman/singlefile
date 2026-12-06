@@ -133,12 +133,62 @@ async function scrambled(request, token, ctx) {
   return request.method === 'HEAD' ? new Response(null, { headers: res.headers }) : res;
 }
 
+// Outside servers through our domain: /~x/<token>, token = the full address scrambled like /~d/ tokens.
+// Used by updater.js when a school filter blocks Achroma's API (game info, thumbnails, the games
+// themselves) or the Lumin game catalog. Only these hosts are forwarded. Method, body and headers pass
+// through. Small text replies (HTML, JS, JSON...) come back scrambled (x-achromatize-s: 1, real type in
+// x-achromatize-type) so filters can't read them; images, big files and streams pass through untouched
+// to keep the Worker's CPU low.
+const OUTSIDE_HOSTS = new Set(['api.spf50krem.com', 'api.tuplantaforma.com', 'api.fotograflar.com', 'api.shor.ch', 'api.tenspot.net', 'api.rymconstrucciones.cl', 'api.bsfa.info', 'api.jurematoz.com', 'api.whatastupididea.com', 'api.alcrb.ru', 'api.shredstreet.com', 'api.garnier-audebourg.org', 'api.fysiomotion.se', 'api.sexualidadesrosario.com.ar', 'api.vaizer.cl', 'ach-api.duckdns.org', 'classwork90.duckdns.org', 'mathclass10.duckdns.org', 'notesbox17.duckdns.org', 'studyhall42.duckdns.org', 'mathstudies.gcorecdn.com', 'd3830kezgbmpki.cloudfront.net', 'd309zhak1ulf.cloudfront.net', 'd3j0d35yiktvmz.cloudfront.net', 'bikesense.org']);
+const outsideHost = h => OUTSIDE_HOSTS.has(h) || /(^|\.)luminsdk\.com$/i.test(h);
+const DROP_REQUEST = /^(host|cookie|cf-.*|x-forwarded-.*|x-real-ip|true-client-ip|cdn-loop)$/i;
+const DROP_RESPONSE = /^(set-cookie|content-encoding|content-length|transfer-encoding|connection|keep-alive|content-security-policy.*|x-frame-options|strict-transport-security|nel|report-to|alt-svc)$/i;
+
+function readToken(token) {
+  const bin = atob(token.replace(/-/g, '+').replace(/_/g, '/'));
+  const b = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i) ^ KEY[i & 31];
+  return new TextDecoder('utf-8', { fatal: true }).decode(b);
+}
+
+async function outside(request, token) {
+  let target;
+  try { target = new URL(readToken(token)); } catch (err) { return new Response('Not found', { status: 404 }); }
+  if (target.protocol !== 'https:' || !outsideHost(target.hostname)) return new Response('Not found', { status: 404 });
+  const headers = new Headers();
+  for (const [k, v] of request.headers) if (!DROP_REQUEST.test(k)) headers.set(k, v);
+  const read = request.method === 'GET' || request.method === 'HEAD';
+  const body = read ? undefined : await request.arrayBuffer();
+  let res;
+  try {
+    res = await fetch(target.href, { method: request.method, headers, body, redirect: 'follow' });
+  } catch (err) {
+    return new Response('Could not reach ' + target.hostname, { status: 502, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  }
+  const out = new Headers();
+  for (const [k, v] of res.headers) if (!DROP_RESPONSE.test(k)) out.set(k, v);
+  out.set('cache-control', 'no-store');
+  const type = res.headers.get('content-type') || '';
+  const len = Number(res.headers.get('content-length') || -1);
+  const empty = request.method === 'HEAD' || [204, 205, 304].includes(res.status);
+  const texty = /^(text\/(html|javascript|css|plain|xml)|application\/(json|javascript|xml|xhtml\+xml|manifest\+json))/i.test(type) && !/event-stream/i.test(type);
+  // Text without a length is read whole too, unless it might be a stream; HTML/JS/JSON replies are small.
+  if (!empty && texty && (len < 0 ? true : len <= 4 * 1024 * 1024)) {
+    out.set('x-achromatize-s', '1');
+    out.set('x-achromatize-type', type);
+    out.set('content-type', 'application/octet-stream');
+    return new Response(scramble(await res.arrayBuffer()), { status: res.status, headers: out });
+  }
+  return new Response(empty ? null : res.body, { status: res.status, headers: out });
+}
+
 // Wisp through this Worker (/~w/), the same tunnel the poop.skin router has at /a/~w/.
 const WISP = 'https://wisp.moderncentral.net/wisp/';
 
 export default {
   async fetch(request, env, ctx) {
     const p = new URL(request.url).pathname;
+    if (p.startsWith('/~x/')) return outside(request, p.slice(4));
     if (p.startsWith('/~w/')) {
       const rest = p.slice(4);
       if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket' || !/^[\w\-\/]*$/.test(rest)) {
