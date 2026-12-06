@@ -75,7 +75,12 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL,
         user_id TEXT NOT NULL, username TEXT NOT NULL, content TEXT NOT NULL, type TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS messages_by_room ON messages (channel, id);
+      CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
     `);
+    // One time: clear the accounts and messages made while testing the server, before Lumen used it.
+    if (!this.sql.exec("SELECT 1 FROM meta WHERE k = 'cleared-tests'").toArray().length) {
+      this.sql.exec("DELETE FROM messages; DELETE FROM sessions; DELETE FROM users; INSERT INTO meta (k, v) VALUES ('cleared-tests', '1')");
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     this.tickets = new Map();   // ticket -> {user, channel, until}
     this.hits = new Map();      // rate limits: key -> [timestamps]
