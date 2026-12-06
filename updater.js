@@ -230,25 +230,42 @@ function achromatizeLogo(LOGO_D) {
     var svg = el('svg', { 'class': 'trace-svg achromatize-logo', viewBox: '0 0 ' + W + ' ' + H, 'aria-label': 'achromatize', role: 'img',
       style: 'width:min(clamp(304px,40.2vw,558px),86vw)' });
     var defs = el('defs', {}, svg);
-    var grad = el('linearGradient', { id: id + '-g', x1: '0%', y1: '0%', x2: '0%', y2: '100%' }, defs);
-    el('stop', { offset: '0%', 'stop-color': '#ffffff' }, grad);
-    el('stop', { offset: '100%', 'stop-color': '#c9c9ce' }, grad);
+    // Three stops so the Lumen theme (lumenTheme) can recolor them for Christmas: white, pink, mint like Lumen's logo.
+    var grad = el('linearGradient', { id: id + '-g', x1: '0%', y1: '0%', x2: '100%', y2: '100%' }, defs);
+    el('stop', { offset: '30%', 'stop-color': '#ffffff', 'class': 'azl-s1' }, grad);
+    el('stop', { offset: '65%', 'stop-color': '#e4e4e7', 'class': 'azl-s2' }, grad);
+    el('stop', { offset: '100%', 'stop-color': '#c9c9ce', 'class': 'azl-s3' }, grad);
     var mask = el('mask', { id: id + '-m', maskUnits: 'userSpaceOnUse', x: '-100', y: '-100', width: W + 300, height: H + 200 }, defs);
     var still = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
     var rect = el('rect', { x: '-100', y: '-100', height: H + 200, width: still ? W + 300 : 0, fill: '#fff' }, mask);
     if (!still) el('animate', { attributeName: 'width', from: '0', to: W + 300, dur: '1.6s', begin: 'indefinite', fill: 'freeze',
       calcMode: 'spline', keyTimes: '0;1', keySplines: '.45 0 .25 1' }, rect);
     el('path', { d: LOGO_D, fill: 'url(#' + id + '-g)', mask: 'url(#' + id + '-m)' }, svg);
+    // Lumen's Santa hat (its 64-unit drawing), tipped onto the end of the word. Shown only in the Christmas season.
+    var hat = el('g', { 'class': 'azl-hat', transform: 'translate(2960 -235) scale(5.6) rotate(24 32 32)' }, svg);
+    el('path', { d: 'M12 44C14 22 30 10 52 14C46 22 45 32 48 44H12Z', fill: '#DC2626' }, hat);
+    el('path', { d: 'M12 44C14 22 30 10 52 14C42 18 35 28 36 44H12Z', fill: '#EF4444' }, hat);
+    el('rect', { x: '8', y: '41', width: '44', height: '11', rx: '5.5', fill: '#F8FAFC' }, hat);
+    el('circle', { cx: '54', cy: '15', r: '6.5', fill: '#FFFFFF' }, hat);
     return svg;
+  }
+  // Lumen's bar under the logo: a glowing white line, candy-cane stripes at Christmas (styled by lumenTheme).
+  function bar(logo) {
+    var next = logo.nextElementSibling;
+    if (next && next.classList && next.classList.contains('azx-logo-bar')) return;
+    var b = document.createElementNS('http://www.w3.org/1999/xhtml', 'div');
+    b.setAttribute('class', 'azx-logo-bar');
+    logo.parentNode.insertBefore(b, logo.nextSibling);
   }
   function swap() {
     var olds = document.querySelectorAll('svg.trace-svg:not(.achromatize-logo)');
     for (var i = 0; i < olds.length; i++) {
       var old = olds[i], next = old.nextElementSibling;
       if (old.style.display !== 'none') old.style.display = 'none';
-      if (next && next.classList.contains('achromatize-logo')) continue;
+      if (next && next.classList.contains('achromatize-logo')) { bar(next); continue; }
       var logo = build();
       old.parentNode.insertBefore(logo, old.nextSibling);
+      bar(logo);
       var anim = logo.querySelector('animate');
       if (anim && anim.beginElement) anim.beginElement();
     }
@@ -667,7 +684,7 @@ function iconProxy(SKIP) {
   sweep(document);
 }
 // The commit in the home page's bottom-right corner (.home-status-commit) is baked into Achroma's build
-// (build-info.js). This shows the latest commit of achroma-ubg/svg on GitHub instead, read by the singlefile
+// (build-info.js). This shows the latest commit of robotlegocatman/singlefile (Achromatize) on GitHub instead, read by the singlefile
 // Worker (/a/~build) so it works where GitHub is blocked.
 function buildCommit() {
   var ENDPOINT = location.origin + (location.pathname.indexOf('/a/') === 0 ? '/a/' : '/') + '~build';
@@ -677,7 +694,7 @@ function buildCommit() {
     var els = document.querySelectorAll('.home-status-commit');
     for (var i = 0; i < els.length; i++) {
       if (els[i].textContent !== sha.slice(0, 7)) els[i].textContent = sha.slice(0, 7);
-      var t = 'Latest achroma-ubg/svg commit on GitHub: ' + sha;
+      var t = 'Achromatize build: latest robotlegocatman/singlefile commit on GitHub, ' + sha;
       if (els[i].getAttribute('title') !== t) els[i].setAttribute('title', t);
     }
   }
@@ -693,8 +710,184 @@ function buildCommit() {
   new MutationObserver(check).observe(document, { childList: true, subtree: true, characterData: true });
   check();
 }
+// Lumen's look for Achromatize, in every Achroma document (home, sidebar, and the pages: Games, AI, Chat,
+// Music, Movies, Settings...). Same rules as Lumen: its Christmas theme is dated, on from December 1 to
+// January 1 (localStorage 'achromatize-season' = 'christmas' or 'off' overrides), and its plain dark look
+// the rest of the year. Achroma's background video and dot particles are swapped for Lumen's background
+// and falling snow (stars out of season); everything else, icons included, is only recolored.
+function lumenTheme() {
+  if (/\/k\.html$/i.test(location.pathname) || /\/_rbx\//.test(location.pathname)) return;
+  var XHTML = 'http://www.w3.org/1999/xhtml';
+  var season = null;
+  try { season = localStorage.getItem('achromatize-season'); } catch (e) {}
+  var now = new Date();
+  var xmas = season === 'christmas' || (season !== 'off' && (now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() === 1)));
+  var root = document.documentElement;
+  root.classList.add('azx');
+  if (xmas) root.classList.add('azx-xmas');
+
+  var X = ':root.azx-xmas ', A = ':root.azx ';
+  var GOLD = 'rgba(250,204,21,.38)', GOLD_SOFT = 'rgba(255,215,130,.18)', DEEP = 'rgba(34,14,24,.86)', SOLID = '#1a1019';
+  var GRAD = 'linear-gradient(135deg,rgba(220,38,38,.44),rgba(16,185,129,.38))';
+  var RED = 'linear-gradient(135deg,#ef4444,#dc2626)';
+  function list(sel, pre) { return sel.split(',').map(function (s) { return pre + s.trim(); }).join(','); }
+  var css = [
+    // Background and particles (top page).
+    A + '#bg-video,' + A + '.bg-twin,' + A + '#dots{display:none!important}',
+    '#azx-bg{position:fixed;inset:0;z-index:0;pointer-events:none;background:#050507}',
+    X + '#azx-bg{background:radial-gradient(circle at 18% 22%,rgba(239,68,68,.44) 0%,transparent 46%),radial-gradient(circle at 82% 24%,rgba(16,185,129,.4) 0%,transparent 48%),radial-gradient(circle at 50% 82%,rgba(245,158,11,.28) 0%,transparent 52%),linear-gradient(145deg,#240a14 0%,#0d261b 50%,#260b16 100%)}',
+    '#azx-snow{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none}',
+    A + '.center-content{z-index:2}',
+    // Christmas: Lumen's soft red/green wash over everything and the red-gold-green line along the top.
+    X + 'body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:999;background:radial-gradient(circle at 50% 15%,rgba(220,38,38,.12) 0%,rgba(5,150,105,.1) 45%,transparent 75%)}',
+    X + 'body::after{content:"";position:fixed;top:0;left:0;right:0;height:3px;z-index:9999;pointer-events:none;background:linear-gradient(90deg,#ef4444,#facc15,#10b981,#ef4444,#facc15,#10b981);box-shadow:0 2px 14px rgba(239,68,68,.65)}',
+    X + '::selection{background:rgba(239,68,68,.45);color:#fff}',
+    // Logo: Lumen's gradient, glow, Santa hat and bar.
+    '.azl-hat{display:none}',
+    X + '.azl-hat{display:inline}',
+    '.achromatize-logo{overflow:visible}',
+    X + '.achromatize-logo .azl-s1{stop-color:#ffffff}' + X + '.achromatize-logo .azl-s2{stop-color:#fecaca}' + X + '.achromatize-logo .azl-s3{stop-color:#bbf7d0}',
+    X + '.achromatize-logo{filter:drop-shadow(0 0 28px rgba(239,68,68,.45))}',
+    '.azx-logo-bar{width:110px;height:4px;margin:10px auto 18px;border-radius:999px;background:linear-gradient(90deg,rgba(255,255,255,.25),#fff,rgba(255,255,255,.25));box-shadow:0 0 14px rgba(255,255,255,.35);animation:azxBreath 3.6s ease-in-out infinite;flex-shrink:0}',
+    X + '.azx-logo-bar{background:repeating-linear-gradient(-45deg,#ef4444 0,#ef4444 8px,#fff 8px,#fff 16px,#10b981 16px,#10b981 24px);box-shadow:0 0 18px rgba(239,68,68,.65)}',
+    '@keyframes azxBreath{0%,100%{opacity:.8;transform:scaleX(.94)}50%{opacity:1;transform:scaleX(1.06)}}',
+    // Home search and its buttons: Lumen's pill search bar and pill links.
+    A + '.search{border-radius:999px!important;min-height:52px;padding-left:8px;backdrop-filter:blur(18px);transition:border-color .3s,box-shadow .3s,transform .3s}',
+    A + '.search:focus-within{transform:translateY(-2px)}',
+    A + '.quick-link{background:rgba(255,255,255,.04)!important;border:1px solid rgba(255,255,255,.1)!important;backdrop-filter:blur(10px)}',
+    A + '.quick-link:hover{background:rgba(255,255,255,.12)!important;border-color:rgba(255,255,255,.28)!important;color:#fff!important}',
+    X + '.search{background:' + DEEP + '!important;border:1.5px solid ' + GOLD + '!important;box-shadow:0 12px 36px rgba(220,38,38,.3),0 0 24px rgba(16,185,129,.22)!important}',
+    X + '.search:focus-within{border-color:rgba(250,204,21,.6)!important}',
+    X + '.quick-link{background:rgba(16,185,129,.12)!important;border-color:rgba(16,185,129,.32)!important;color:#d1fae5!important}',
+    X + '.quick-link:hover{background:rgba(16,185,129,.24)!important;border-color:rgba(250,204,21,.48)!important;color:#fff!important}',
+    // Sidebar and top bar.
+    A + '.sidebar{background:rgba(5,5,7,.82)!important;border-right:1px solid rgba(255,255,255,.07)!important}',
+    X + '.sidebar{background:linear-gradient(180deg,rgba(38,12,23,.94) 0%,rgba(15,41,30,.94) 52%,rgba(36,11,21,.94) 100%)!important;border-right:1.5px solid rgba(250,204,21,.32)!important;box-shadow:6px 0 32px rgba(220,38,38,.24)!important}',
+    X + '.topbar{background:rgba(22,8,15,.82)!important;border-bottom:1px solid rgba(250,204,21,.22)!important}',
+    A + '.url-bar{border-radius:999px!important}',
+    X + '.url-bar{background:' + DEEP + '!important;border:1.5px solid rgba(250,204,21,.32)!important;box-shadow:0 0 18px rgba(220,38,38,.18)!important}',
+    A + '.sidebar-tab-indicator{background:rgba(255,255,255,.12)!important;border:1px solid rgba(255,255,255,.28);box-shadow:0 4px 18px rgba(0,0,0,.35)}',
+    A + '.sidebar-tab.active{color:#fff!important}',
+    X + '.sidebar-tab-indicator{background:' + GRAD + '!important;border:1px solid rgba(250,204,21,.55)!important;box-shadow:0 4px 18px rgba(239,68,68,.34)!important}',
+    X + '.sidebar-tab.active{color:#fef08a!important}',
+    X + '.sidebar-tab:not(.active):hover,' + X + '.sidebar-nav-item:hover{background:linear-gradient(135deg,rgba(239,68,68,.3),rgba(16,185,129,.26))!important;color:#fff!important}',
+    X + '.sidebar-nav-item.active{background:' + GRAD + '!important;color:#fef08a!important;border-radius:12px}',
+    X + '.sidebar-shortcut{background:rgba(255,255,255,.09)!important;border:1px solid rgba(250,204,21,.22)!important}',
+    X + '.sidebar-shortcut:hover{border-color:rgba(250,204,21,.5)!important}',
+    X + '.sidebar-divider{background:rgba(250,204,21,.18)!important}',
+    X + '.home-status,' + X + '.home-discord{color:rgba(254,240,138,.55)!important}',
+    // Pages show the Christmas background through their frame.
+    X + '.page-overlay-frame,' + X + '.page-loading{background:rgba(18,6,12,.5)!important}',
+    X + '.page-progress{background:linear-gradient(90deg,#ef4444,#facc15,#10b981)!important}',
+    // Main buttons (white in Achroma): Lumen's red Launch button.
+    list('.auth-submit,.forum-new-btn,.room-send,.cm-save,.mv-btn-primary,.shop-buy,.warning-ack,.vs-done,.modal-new-playlist-btn,.profile-friend-btn,.modal-submit-btn,.ai-chat-send,.ai-share-send', X) +
+      '{background:' + RED + '!important;color:#fff!important;border-color:transparent!important;box-shadow:0 0 16px rgba(239,68,68,.45)!important}',
+    // Sliding selections and active markers: Lumen's red-to-green pick with a gold edge.
+    list('.mode-toggle-thumb,.mv-toggle-thumb,.cm-kind-thumb,.dl-toggle-thumb', X) + '{background:' + GRAD + '!important;border:1px solid rgba(250,204,21,.55);box-shadow:0 4px 14px rgba(239,68,68,.3)}',
+    list('.mode-toggle-option.selected,.cm-kind-option.selected,.dl-toggle-option.selected,.mv-toggle button.selected', X) + '{color:#fef08a!important}',
+    X + '.forum-filter button.selected{background:' + GRAD + '!important;color:#fef08a!important}',
+    X + '.settings-nav-line{background:linear-gradient(180deg,#ef4444,#facc15,#10b981)!important}',
+    X + '.settings-nav-item.active{color:#fef08a!important}',
+    X + '.settings-nav-new,' + X + '.sidebar-nav-new{background:#ef4444!important}',
+    list('.settings-toggle.on,.linkgen-check', X) + '{background:#10b981!important;border-color:#10b981!important}',
+    list('.cloud-spinner,.chat-spinner,.vms-spinner,.page-loading-spinner', X) + '{border-top-color:#facc15!important;border-color:rgba(250,204,21,.85)!important;border-right-color:transparent!important}',
+    // Boxes, search fields and pickers.
+    list('.games-search,.music-search,.mv-search,.ai-search,.ai-chat-field,.mode-toggle,.mv-toggle,.dl-toggle,.games-fav-toggle,.source-picker-trigger,.settings-select-trigger,.linkgen-select-trigger,.room-field,.forum-search,.forum-filter,.gm-search-wrap,.ai-model-trigger,.ai-share-field,.linkgen-count,.auth-field,.cm-kind,.vs-mode,.gift-seg,.tw-coins,.gif-picker-search', X) +
+      '{background:' + DEEP + '!important;border-color:rgba(250,204,21,.32)!important}',
+    list('.games-search:focus-within,.music-search:focus-within,.mv-search:focus-within,.ai-search:focus-within,.ai-chat-field:focus-within,.room-field:focus-within,.auth-field:focus-within', X) +
+      '{border-color:rgba(250,204,21,.6)!important;box-shadow:0 0 0 3px rgba(250,204,21,.12),0 0 22px rgba(220,38,38,.22)!important}',
+    // Menus, pop-ups and dialogs.
+    list('.modal-card,.status-menu,.mention-popup,.emoji-picker,.gif-picker,.search-suggest,.room-panel,.call-user-pop,.sidebar-voice-pop,.source-picker-menu,.settings-select-menu,.linkgen-select-menu,.playing-pill-card,.ai-share,.reaction-tip,.call-incoming,.status-bubble-card', X) +
+      '{background:' + SOLID + '!important;border-color:' + GOLD_SOFT + '!important}',
+    // Cards.
+    list('.game-card,.linkgen-card,.shop-card,.mv-poster-art,.voice-panel,.tw-side,.fm-attach-preview', X) + '{background:rgba(255,255,255,.06)!important;border-color:rgba(255,215,130,.16)!important}',
+    list('.game-card:hover,.linkgen-card:hover', X) + '{border-color:rgba(250,204,21,.48)!important;box-shadow:0 6px 22px rgba(220,38,38,.25)!important}',
+    X + '.ai-msg-bubble{background:linear-gradient(135deg,rgba(220,38,38,.28),rgba(16,185,129,.22))!important;border:1px solid rgba(250,204,21,.3)}',
+    X + '.ai-usage-bar>*{background:linear-gradient(90deg,#ef4444,#facc15,#10b981)!important}',
+    list('input:not(#azc-root *),textarea:not(#azc-root *),select:not(#azc-root *)', X) + '{caret-color:#facc15}'
+  ].join('\n');
+
+  function addStyle() {
+    if (document.getElementById('azx-style')) return true;
+    var head = document.head || document.querySelector('head');
+    if (!head) return false;
+    var st = document.createElementNS(XHTML, 'style');
+    st.id = 'azx-style';
+    st.textContent = css;
+    head.appendChild(st);
+    return true;
+  }
+
+  // Lumen's falling particles: snowflakes at Christmas (1.6-4.8px), small stars otherwise, swaying as they
+  // fall and pushed aside by the pointer. Drawn on a canvas in place of Achroma's dots, behind the sidebar.
+  var started = false;
+  function snow() {
+    var dots = document.getElementById('dots');
+    if (started || !dots || !dots.parentNode) return;
+    started = true;
+    var bg = document.createElementNS(XHTML, 'div');
+    bg.id = 'azx-bg';
+    var canvas = document.createElementNS(XHTML, 'canvas');
+    canvas.id = 'azx-snow';
+    dots.parentNode.insertBefore(bg, dots);
+    dots.parentNode.insertBefore(canvas, dots);
+    var ctx = canvas.getContext('2d');
+    var W = 0, H = 0, flakes = [], R = 90, px = null, py = null;
+    function make(y) {
+      return { x: Math.random() * W, y: y, size: xmas ? Math.random() * 3.2 + 1.6 : Math.random() * 2.2 + 0.8,
+        alpha: Math.random() * 0.7 + 0.3, speed: Math.random() * 0.9 + 0.3, dx: 0, dy: 0 };
+    }
+    function fit() {
+      var w = window.innerWidth, h = window.innerHeight;
+      if (!w || !h || (w === W && h === H)) return;
+      var first = flakes.length === 0;
+      W = w; H = h;
+      canvas.width = W; canvas.height = H;
+      var count = Math.min(140, Math.floor((W * H) / 5000));
+      flakes = flakes.filter(function (s) { return s.x <= W + 10; });
+      while (flakes.length > count) flakes.pop();
+      while (flakes.length < count) flakes.push(make(first ? Math.random() * H : -10 - Math.random() * H * 0.3));
+    }
+    window.addEventListener('pointermove', function (e) { px = e.clientX; py = e.clientY; }, { passive: true });
+    window.addEventListener('pointerdown', function (e) { px = e.clientX; py = e.clientY; }, { passive: true });
+    document.addEventListener('pointerleave', function () { px = null; }, { passive: true });
+    function draw() {
+      if (!canvas.isConnected) { started = false; return; }
+      if (!document.hidden) {
+        fit();
+        ctx.clearRect(0, 0, W, H);
+        ctx.fillStyle = '#ffffff';
+        for (var i = 0; i < flakes.length; i++) {
+          var s = flakes[i];
+          s.y += s.speed;
+          s.x += Math.sin(s.y / 40) * 0.3;
+          if (s.y > H + 10) { s.y = -10; s.x = Math.random() * W; s.dx = 0; s.dy = 0; }
+          s.dx *= 0.92; s.dy *= 0.92;
+          if (px !== null) {
+            var ex = s.x + s.dx - px, ey = s.y + s.dy - py, d = Math.sqrt(ex * ex + ey * ey);
+            if (d < R) {
+              var nx = d > 0.01 ? ex / d : 1, ny = d > 0.01 ? ey / d : 0, push = (R - d) * 0.35;
+              s.dx += nx * push; s.dy += ny * push;
+            }
+          }
+          ctx.globalAlpha = s.alpha;
+          ctx.beginPath();
+          ctx.arc(s.x + s.dx, s.y + s.dy, s.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      requestAnimationFrame(draw);
+    }
+    fit();
+    draw();
+  }
+
+  function check() { addStyle(); snow(); }
+  new MutationObserver(check).observe(document, { childList: true, subtree: true });
+  check();
+}
 const ICON_SKIP = ['api.spf50krem.com', 'api.tuplantaforma.com', 'api.fotograflar.com', 'api.shor.ch', 'api.tenspot.net', 'api.rymconstrucciones.cl', 'api.bsfa.info', 'api.jurematoz.com', 'api.whatastupididea.com', 'api.alcrb.ru', 'api.shredstreet.com', 'api.garnier-audebourg.org', 'api.fysiomotion.se', 'api.sexualidadesrosario.com.ar', 'api.vaizer.cl', 'ach-api.duckdns.org', 'classwork90.duckdns.org', 'mathclass10.duckdns.org', 'notesbox17.duckdns.org', 'studyhall42.duckdns.org', 'mathstudies.gcorecdn.com', 'd3830kezgbmpki.cloudfront.net', 'd309zhak1ulf.cloudfront.net', 'd3j0d35yiktvmz.cloudfront.net', 'bikesense.org'];
-const CUSTOM_WISP = '(' + achromatizeConsole + ')();(' + gameFrames + ')();(' + iconProxy + ')(' + JSON.stringify(ICON_SKIP) + ');(' + buildCommit + ')();(' + customWisp + ')();(' + achromatize + ')();(' + achromatizeLogo + ')(' + JSON.stringify(LOGO_D) + ');(' + tabPresets + ')();';
+const CUSTOM_WISP = '(' + achromatizeConsole + ')();(' + lumenTheme + ')();(' + gameFrames + ')();(' + iconProxy + ')(' + JSON.stringify(ICON_SKIP) + ');(' + buildCommit + ')();(' + customWisp + ')();(' + achromatize + ')();(' + achromatizeLogo + ')(' + JSON.stringify(LOGO_D) + ');(' + tabPresets + ')();';
 // Adds the snippet to Achroma's own HTML pages (only files in the build, never proxied sites).
 async function withCustomWisp(res, req, path) {
   if (path === null || req.mode !== 'navigate' || !/\.html?$/i.test(path) || !u.some(b => b['m']['files'][path])) return res;

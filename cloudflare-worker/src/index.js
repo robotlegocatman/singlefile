@@ -196,19 +196,19 @@ async function icon(request, token) {
   });
 }
 
-// /~build: the latest commit of achroma-ubg/svg on GitHub, for the home page's corner. Read from git's own
+// /~build: the latest commit of robotlegocatman/singlefile (Achromatize itself) on GitHub, for the home page's corner. Read from git's own
 // ref list (no API rate limit), with the GitHub API as a backup.
 async function buildInfo() {
   let sha = null;
   try {
-    const r = await fetch('https://github.com/achroma-ubg/svg.git/info/refs?service=git-upload-pack', {
+    const r = await fetch('https://github.com/robotlegocatman/singlefile.git/info/refs?service=git-upload-pack', {
       headers: { 'user-agent': 'git/2.47.0' }, cf: { cacheTtl: 120, cacheEverything: true }
     });
     if (r.ok) { const m = (await r.text()).match(/([0-9a-f]{40}) refs\/heads\/main\n/); if (m) sha = m[1]; }
   } catch (err) { /* try the API */ }
   if (!sha) {
     try {
-      const r = await fetch('https://api.github.com/repos/achroma-ubg/svg/commits/main', {
+      const r = await fetch('https://api.github.com/repos/robotlegocatman/singlefile/commits/main', {
         headers: { 'user-agent': 'achromatize', accept: 'application/vnd.github.sha' }, cf: { cacheTtl: 120, cacheEverything: true }
       });
       if (r.ok) { const t = (await r.text()).trim(); if (/^[0-9a-f]{40}$/.test(t)) sha = t; }
