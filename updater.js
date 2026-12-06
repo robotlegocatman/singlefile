@@ -242,7 +242,7 @@ function achromatizeLogo(LOGO_D) {
       calcMode: 'spline', keyTimes: '0;1', keySplines: '.45 0 .25 1' }, rect);
     el('path', { d: LOGO_D, fill: 'url(#' + id + '-g)', mask: 'url(#' + id + '-m)' }, svg);
     // Lumen's Santa hat (its 64-unit drawing), tipped onto the end of the word. Shown only in the Christmas season.
-    var hat = el('g', { 'class': 'azl-hat', transform: 'translate(2960 -235) scale(5.6) rotate(24 32 32)' }, svg);
+    var hat = el('g', { 'class': 'azl-hat', transform: 'translate(2985 10) scale(5.2) rotate(24 32 32)' }, svg);
     el('path', { d: 'M12 44C14 22 30 10 52 14C46 22 45 32 48 44H12Z', fill: '#DC2626' }, hat);
     el('path', { d: 'M12 44C14 22 30 10 52 14C42 18 35 28 36 44H12Z', fill: '#EF4444' }, hat);
     el('rect', { x: '8', y: '41', width: '44', height: '11', rx: '5.5', fill: '#F8FAFC' }, hat);
@@ -722,11 +722,20 @@ function lumenTheme() {
   try { season = localStorage.getItem('achromatize-season'); } catch (e) {}
   var now = new Date();
   var xmas = season === 'christmas' || (season !== 'off' && (now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() === 1)));
-  var root = document.documentElement;
-  root.classList.add('azx');
-  if (xmas) root.classList.add('azx-xmas');
+  // Achroma rewrites the root's class list, so the theme classes are put back whenever they go missing.
+  function mark() {
+    var els = [document.documentElement, document.querySelector('html')];
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (!el) continue;
+      if (!el.classList.contains('azx')) el.classList.add('azx');
+      if (xmas && !el.classList.contains('azx-xmas')) el.classList.add('azx-xmas');
+    }
+  }
+  mark();
 
-  var X = ':root.azx-xmas ', A = ':root.azx ';
+  // Class selectors, not :root: in app.svg the root is the outer <svg> and the page is an <html> inside it.
+  var X = '.azx-xmas ', A = '.azx ';
   var GOLD = 'rgba(250,204,21,.38)', GOLD_SOFT = 'rgba(255,215,130,.18)', DEEP = 'rgba(34,14,24,.86)', SOLID = '#1a1019';
   var GRAD = 'linear-gradient(135deg,rgba(220,38,38,.44),rgba(16,185,129,.38))';
   var RED = 'linear-gradient(135deg,#ef4444,#dc2626)';
@@ -756,7 +765,7 @@ function lumenTheme() {
     A + '.search:focus-within{transform:translateY(-2px)}',
     A + '.quick-link{background:rgba(255,255,255,.04)!important;border:1px solid rgba(255,255,255,.1)!important;backdrop-filter:blur(10px)}',
     A + '.quick-link:hover{background:rgba(255,255,255,.12)!important;border-color:rgba(255,255,255,.28)!important;color:#fff!important}',
-    X + '.search{background:' + DEEP + '!important;border:1.5px solid ' + GOLD + '!important;box-shadow:0 12px 36px rgba(220,38,38,.3),0 0 24px rgba(16,185,129,.22)!important}',
+    X + '.search{background:' + DEEP + '!important;border:1.5px solid rgba(250,204,21,.5)!important;box-shadow:0 12px 36px rgba(220,38,38,.3),0 0 24px rgba(16,185,129,.22)!important}',
     X + '.search:focus-within{border-color:rgba(250,204,21,.6)!important}',
     X + '.quick-link{background:rgba(16,185,129,.12)!important;border-color:rgba(16,185,129,.32)!important;color:#d1fae5!important}',
     X + '.quick-link:hover{background:rgba(16,185,129,.24)!important;border-color:rgba(250,204,21,.48)!important;color:#fff!important}',
@@ -882,8 +891,8 @@ function lumenTheme() {
     draw();
   }
 
-  function check() { addStyle(); snow(); }
-  new MutationObserver(check).observe(document, { childList: true, subtree: true });
+  function check() { mark(); addStyle(); snow(); }
+  new MutationObserver(check).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
   check();
 }
 const ICON_SKIP = ['api.spf50krem.com', 'api.tuplantaforma.com', 'api.fotograflar.com', 'api.shor.ch', 'api.tenspot.net', 'api.rymconstrucciones.cl', 'api.bsfa.info', 'api.jurematoz.com', 'api.whatastupididea.com', 'api.alcrb.ru', 'api.shredstreet.com', 'api.garnier-audebourg.org', 'api.fysiomotion.se', 'api.sexualidadesrosario.com.ar', 'api.vaizer.cl', 'ach-api.duckdns.org', 'classwork90.duckdns.org', 'mathclass10.duckdns.org', 'notesbox17.duckdns.org', 'studyhall42.duckdns.org', 'mathstudies.gcorecdn.com', 'd3830kezgbmpki.cloudfront.net', 'd309zhak1ulf.cloudfront.net', 'd3j0d35yiktvmz.cloudfront.net', 'bikesense.org'];
