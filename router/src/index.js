@@ -27,7 +27,7 @@ export default {
 
     if (path.startsWith('/a/~w/')) return wisp(request, path.slice(6));
     // Outside servers through our domain (Achroma's API, Lumin), scrambled; any method, with its body.
-    if (path.startsWith('/a/~x/')) {
+    if (path.startsWith('/a/~x/') || path === '/a/~ai/chat') {
       return fetch(ACHROMATIZE + path.slice(2), { method: request.method, headers: request.headers, body: read ? undefined : request.body });
     }
     // A game moved onto our domain (/a/~g/...) that asks for a root path of Achroma's server.

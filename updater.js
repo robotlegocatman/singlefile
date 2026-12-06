@@ -729,6 +729,13 @@ async function outside(target, request) {
   const body = method === 'GET' || method === 'HEAD' ? undefined : await request.clone().arrayBuffer();
   const headers = new Headers();
   request.headers.forEach((v, k) => headers.set(k, v));
+  // Achroma's AI server answers every message with "No response — try rephrasing that.", so the AI page's
+  // chat goes to our own AI (the singlefile Worker's /~ai/chat, Workers AI), which answers in the same format.
+  if (method === 'POST' && OUTSIDE_HOSTS.has(host) && new URL(target).pathname === '/api/ai/chat') {
+    headers.set('x-achromatize', '1');
+    const res = await fetch(self.registration.scope + '~ai/chat', { method, headers, body, credentials: 'omit', cache: 'no-store' });
+    return rewrap(res, res.headers.get('x-achromatize-type'), res.headers.get('x-achromatize-s') === '1' && res.body ? res.body.pipeThrough(unscrambler()) : res.body);
+  }
   if ((blockedUntil.get(host) || 0) < Date.now()) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 5000);

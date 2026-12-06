@@ -182,6 +182,90 @@ async function outside(request, token) {
   return new Response(empty ? null : res.body, { status: res.status, headers: out });
 }
 
+// AI for Achromatize's AI page. Achroma's own AI server (api.../api/ai/chat) answers every message with
+// "No response — try rephrasing that.", so updater.js sends that request here instead: POST /~ai/chat
+// with Achroma's body ({messages}). The answer comes from Workers AI and goes back in the stream format
+// Achroma's page reads (data: {"delta": "..."} lines, then data: {"done": true, ...}), scrambled like /~x/.
+// Only requests from our own pages are taken (Origin and a header), and the chat is capped, so the
+// account's Workers AI allowance isn't open to everyone.
+const AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+const AI_SYSTEM = 'You are Achromatize AI, a helpful, friendly assistant. Answer clearly. Use Markdown when it helps (lists, code blocks).';
+const ourOrigin = o => /^https:\/\/([a-z0-9-]+\.)*poop\.skin$/i.test(o) || o === 'https://singlefile.elliotloveslemonade.workers.dev';
+
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(p => (p && (p.text || (typeof p === 'string' ? p : ''))) || '').join('\n');
+  return content == null ? '' : String(content);
+}
+
+async function aiChat(request, env, ctx) {
+  if (request.method !== 'POST') return new Response('POST only', { status: 405 });
+  if (!ourOrigin(request.headers.get('origin') || '') || request.headers.get('x-achromatize') !== '1') {
+    return new Response('Forbidden', { status: 403 });
+  }
+  let input;
+  try { input = await request.json(); } catch (err) { return new Response('Bad JSON', { status: 400 }); }
+  // Last 24 messages, 24k characters at most, newest kept.
+  let messages = (Array.isArray(input.messages) ? input.messages : [])
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant'))
+    .map(m => ({ role: m.role, content: textOf(m.content).slice(0, 12000) }))
+    .filter(m => m.content.trim())
+    .slice(-24);
+  let total = 0;
+  for (let i = messages.length - 1; i >= 0; i--) { total += messages[i].content.length; if (total > 24000) { messages = messages.slice(i + 1); break; } }
+  if (!messages.length) return new Response('No message', { status: 400 });
+
+  const enc = new TextEncoder();
+  let pos = 0;
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  // Each line is scrambled as it's written: byte i ^ KEY[i % 32], counting across the whole reply.
+  const send = async obj => {
+    const b = enc.encode('data: ' + JSON.stringify(obj) + '\n\n');
+    for (let i = 0; i < b.length; i++) b[i] ^= KEY[(pos + i) & 31];
+    pos += b.length;
+    await writer.write(b);
+  };
+  ctx.waitUntil((async () => {
+    let produced = 0;
+    try {
+      const stream = await env.AI.run(AI_MODEL, { messages: [{ role: 'system', content: AI_SYSTEM }, ...messages], stream: true, max_tokens: 2048 });
+      const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += value;
+        let cut;
+        while ((cut = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, cut).trim();
+          buf = buf.slice(cut + 1);
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          let j;
+          try { j = JSON.parse(data); } catch (err) { continue; }
+          const piece = typeof j.response === 'string' ? j.response : (j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content) || '';
+          if (piece) { produced += piece.length; await send({ delta: piece }); }
+        }
+      }
+      if (!produced) await send({ delta: 'No response — try rephrasing that.' });
+      await send({ done: true, truncated: false, model: 'achromatize-ai' });
+    } catch (err) {
+      await send({ delta: 'The AI is busy right now (' + (err && err.message || 'error') + '). Try again in a minute.' });
+      await send({ done: true, truncated: false, model: 'achromatize-ai' });
+    } finally {
+      try { await writer.close(); } catch (err) {}
+    }
+  })());
+  return new Response(readable, { status: 200, headers: {
+    'content-type': 'application/octet-stream',
+    'x-achromatize-s': '1',
+    'x-achromatize-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store'
+  } });
+}
+
 // Wisp through this Worker (/~w/), the same tunnel the poop.skin router has at /a/~w/.
 const WISP = 'https://wisp.moderncentral.net/wisp/';
 
@@ -189,6 +273,7 @@ export default {
   async fetch(request, env, ctx) {
     const p = new URL(request.url).pathname;
     if (p.startsWith('/~x/')) return outside(request, p.slice(4));
+    if (p === '/~ai/chat') return aiChat(request, env, ctx);
     if (p.startsWith('/~w/')) {
       const rest = p.slice(4);
       if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket' || !/^[\w\-\/]*$/.test(rest)) {
