@@ -40,7 +40,7 @@
 import { DurableObject } from 'cloudflare:workers';
 
 // Accounts with the owner role. Add an id here (and push) to make that account an owner.
-const OWNER_IDS = [];
+const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
 
 const ROOMS = new Set(['general', 'gaming', 'off-topic']);
 const FRIEND_BUS = '__lumen_friend_events__';
