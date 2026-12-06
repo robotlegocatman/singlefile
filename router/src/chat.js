@@ -82,6 +82,12 @@ export class LumenChat extends DurableObject {
     if (!this.sql.exec("SELECT 1 FROM meta WHERE k = 'cleared-tests'").toArray().length) {
       this.sql.exec("DELETE FROM messages; DELETE FROM sessions; DELETE FROM users; INSERT INTO meta (k, v) VALUES ('cleared-tests', '1')");
     }
+    // One time: remove the three accounts from the browser test of Lumen's chat screen.
+    if (!this.sql.exec("SELECT 1 FROM meta WHERE k = 'cleared-ui-tests'").toArray().length) {
+      const ids = "(SELECT id FROM users WHERE name_key IN ('ui_pagetester', 'ui_tester', 'ui_friend'))";
+      this.sql.exec(`DELETE FROM messages WHERE user_id IN ${ids}; DELETE FROM sessions WHERE user_id IN ${ids};
+        DELETE FROM users WHERE name_key IN ('ui_pagetester', 'ui_tester', 'ui_friend'); INSERT INTO meta (k, v) VALUES ('cleared-ui-tests', '1')`);
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     this.tickets = new Map();   // ticket -> {user, channel, until}
     this.hits = new Map();      // rate limits: key -> [timestamps]
