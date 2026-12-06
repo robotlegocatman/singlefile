@@ -14,13 +14,19 @@ function customWisp() {
   // Up = the socket opens and the first packet is Wisp's CONTINUE (type 3).
   function wispUp(url, ms) {
     return new Promise(function (done) {
-      var ws, timer = setTimeout(function () { end(false); }, ms);
-      function end(ok) { clearTimeout(timer); try { ws.close(); } catch (e) {} done(ok); done = function () {}; }
-      try { ws = new WebSocket(url); } catch (e) { return end(false); }
+      var ws, t0 = Date.now(), timer = setTimeout(function () { end(false, 'no answer in ' + (ms / 1000) + 's'); }, ms);
+      function end(ok, why) {
+        clearTimeout(timer);
+        try { ws.close(); } catch (e) {}
+        var msg = '[Wisp] test ' + url + ': ' + (ok ? 'works (' + (Date.now() - t0) + ' ms)' : 'failed, ' + why);
+        ok ? console.info(msg) : console.warn(msg);
+        done(ok); done = function () {}; end = function () {};
+      }
+      try { ws = new WebSocket(url); } catch (e) { return end(false, 'could not start: ' + e.message); }
       ws.binaryType = 'arraybuffer';
-      ws.onmessage = function (e) { end(new Uint8Array(e.data)[0] === 3); };
-      ws.onerror = function () { end(false); };
-      ws.onclose = function () { end(false); };
+      ws.onmessage = function (e) { var t = new Uint8Array(e.data)[0]; end(t === 3, 'not a Wisp server (first packet ' + t + ')'); };
+      ws.onerror = function () { end(false, 'connection error (blocked, or the server is down)'); };
+      ws.onclose = function (e) { end(false, 'closed with code ' + e.code); };
     });
   }
   // No custom server: use whichever route answers first, remembered for this tab (all its frames).
@@ -46,7 +52,12 @@ function customWisp() {
       });
     }));
   }
-  var pick = function () { var c = custom(); return c || auto(); };  try { Object.defineProperty(window, '__ACHROMA_TRANSPORT__', { configurable: false, get: function () { return pick; }, set: function () {} }); } catch (e) {}
+  var said = false;
+  var pick = function () {
+    var c = custom();
+    if (c && !said) { said = true; console.info('[Wisp] using your server from Settings: ' + c); }
+    return c || auto();
+  };  try { Object.defineProperty(window, '__ACHROMA_TRANSPORT__', { configurable: false, get: function () { return pick; }, set: function () {} }); } catch (e) {}
   if (!/\/pages\/settings\.html$/.test(location.pathname)) return;
 
   // Accepts "wisp.example.com/wisp" too: adds wss:// and the trailing "/" Wisp needs. null = not a Wisp address.
@@ -399,6 +410,9 @@ function achromatizeConsole() {
     return n;
   }
   var CSS =
+    '#azc-root{position:fixed;inset:0;width:auto;height:auto;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none;color:inherit}' +
+    '#azc-root::backdrop{background:transparent}' +
+    '#azc-root>*{pointer-events:auto}' +
     '#azc-btn{position:fixed;right:14px;bottom:56px;z-index:2147483000;width:40px;height:40px;box-sizing:border-box;border-radius:11px;border:1px solid rgba(255,255,255,.14);background:rgba(14,14,18,.88);color:rgba(255,255,255,.7);font:700 13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;align-items:center;justify-content:center;cursor:pointer;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);touch-action:none;user-select:none;-webkit-user-select:none;transition:color .2s,border-color .2s,transform .06s;padding:0;margin:0}' +
     '#azc-btn:hover{color:#fff;border-color:rgba(255,255,255,.32)}' +
     '#azc-btn:active{transform:scale(.965)}' +
@@ -427,16 +441,50 @@ function achromatizeConsole() {
     host.appendChild(root);
     buffer.forEach(show);
 
+    // On top of everything: the console is a popover, so it sits in the browser's top layer, above any
+    // z-index and above fullscreen views and modal overlays. Something that enters the top layer later
+    // would cover it, so it moves back to the front when that happens (checked on fullscreen changes,
+    // when the button is used, and every second while it's on).
+    var TOP = typeof root.showPopover === 'function', shown = false, layers = '';
+    if (TOP) root.setAttribute('popover', 'manual');
+    function others() {
+      var list = [];
+      try { list = document.querySelectorAll(':modal, :fullscreen, :popover-open'); } catch (e) {
+        try { list = document.querySelectorAll(':modal, :fullscreen'); } catch (e2) {}
+      }
+      var sig = [];
+      for (var i = 0; i < list.length; i++) if (list[i] !== root) sig.push(list[i].nodeName + '#' + (list[i].id || i));
+      return sig.join(',');
+    }
+    function raise() {
+      if (!shown) return;
+      if (!TOP) { root.style.display = ''; return; }
+      // A modal overlay makes everything outside it unclickable, so the console moves inside it while it's open.
+      var modal = null;
+      try { modal = document.querySelector(':modal'); } catch (e) {}
+      var home = modal || host;
+      if (root.parentNode !== home) home.appendChild(root);
+      try { if (root.matches(':popover-open')) root.hidePopover(); } catch (e) {}
+      try { root.showPopover(); } catch (e) {}
+      layers = others();
+    }
     function setOn(on) {
-      root.style.display = on ? '' : 'none';
+      shown = on;
+      if (on) raise();
+      else if (TOP) { try { root.hidePopover(); } catch (e) {} }
+      else root.style.display = 'none';
       if (!on) panel.classList.remove('open');
       else restore(false);
     }
+    document.addEventListener('fullscreenchange', function () { setTimeout(raise, 0); });
+    document.addEventListener('webkitfullscreenchange', function () { setTimeout(raise, 0); });
+    setInterval(function () { if (shown && others() !== layers) raise(); }, 1000);
     function isOn() { try { return localStorage.getItem(KEY) === '1'; } catch (e) { return false; } }
     window.addEventListener('storage', function (e) { if (e.key === KEY || e.key === null) setOn(isOn()); });
 
     btn.addEventListener('click', function () {
       if (btn.__dragged) return; // a drag ends with a click; ignore it
+      raise();
       panel.classList.toggle('open');
       body.scrollTop = body.scrollHeight;
     });
@@ -445,7 +493,17 @@ function achromatizeConsole() {
     copy.addEventListener('click', function () {
       var t = buffer.map(function (l) { return '[' + l.time + '] ' + (l.where ? '(' + l.where + ') ' : '') + l.msg; }).join('\n');
       var done = function () { copy.textContent = 'Copied'; setTimeout(function () { copy.textContent = 'Copy'; }, 1200); };
-      if (navigator.clipboard) navigator.clipboard.writeText(t).then(done, function () {});
+      // The clipboard API can be blocked inside frames (the about:blank cloak), so fall back to a hidden textarea.
+      var fallback = function () {
+        var ta = el('textarea', { style: 'position:fixed;left:-9999px;top:0;opacity:0' });
+        ta.value = t;
+        root.appendChild(ta);
+        ta.select();
+        try { if (document.execCommand('copy')) done(); } catch (e) {}
+        root.removeChild(ta);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, fallback);
+      else fallback();
     });
 
     // Drag the button anywhere; on release it bounces to the nearest left/right edge and keeps that spot.
