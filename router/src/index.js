@@ -1,5 +1,5 @@
-/* fancy-unit-4afd: the poop.skin router. It runs on every *.poop.skin name (the wildcard route) and on
- * trymy.poop.skin (custom domain).
+/* fancy-unit-4afd: the poop.skin router. It runs on every *.poop.skin and *.moderncentral.net name (wildcard
+ * routes; existing moderncentral.net subdomains are excluded routes) and on trymy.poop.skin (custom domain).
  *
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
  *   /a/...       -> Achromatize, from the singlefile Worker (index.svg at /a/, updater.js at /a/updater.js)
