@@ -114,6 +114,18 @@
 
   .name { margin-top: 22px; font-size: 26px; font-weight: 650; letter-spacing: -.03em; }
   .desc { margin-top: 6px; color: var(--muted); font-size: 14px; max-width: 30ch; }
+  .perks { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 7px; }
+  .perks li {
+    position: relative; padding-left: 22px;
+    color: #c4c4cc; font-size: 13px; line-height: 1.4;
+  }
+  /* A small check mark in the card's accent colour. */
+  .perks li::before {
+    content: ""; position: absolute; left: 2px; top: 4px;
+    width: 10px; height: 5px;
+    border-left: 2px solid var(--accent); border-bottom: 2px solid var(--accent);
+    transform: rotate(-45deg);
+  }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 18px; }
   .tags span {
     font-size: 12px; color: #c4c4cc;
@@ -202,8 +214,16 @@
         <kbd>2</kbd>
       </div>
       <div class="name">Achromatize</div>
-      <p class="desc">Full browser with movies, music, games and Roblox.</p>
-      <div class="tags"><span>Movies</span><span>Music</span><span>Roblox</span></div>
+      <p class="desc">More functionality than Lumen. Has a fully custom, unblocked AI running Llama.</p>
+      <ul class="perks">
+        <li>Works on school Wi-Fi: sites, games and AI all load through this link</li>
+        <li>1,000+ games, plus movies, music and Roblox</li>
+        <li>Real tabs, like a full browser</li>
+        <li>No pop-up ads</li>
+        <li>Chat with friends</li>
+        <li>Tab disguises: Classroom, Schoology, Clever, and Khan Academy when you look away</li>
+      </ul>
+      <div class="tags"><span>AI</span><span>Games</span><span>Movies</span><span>Music</span><span>Roblox</span></div>
       <div class="open">Open Achromatize
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
       </div>
