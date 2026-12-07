@@ -17,6 +17,9 @@ export { LumenChat };
 
 const LUMEN = 'https://plain-feather-4c3e.accaltaccalt6.workers.dev';
 const ACHROMATIZE = 'https://singlefile.elliotloveslemonade.workers.dev';
+// Through the service binding (env.ACHROMATIZE) a request to the singlefile Worker isn't counted as a second
+// request against the free plan's daily limit, as a fetch to its public address is.
+const achromatize = (env, url, init) => env.ACHROMATIZE ? env.ACHROMATIZE.fetch(url, init) : fetch(url, init);
 const LANDING = [
   'https://raw.githubusercontent.com/robotlegocatman/singlefile/main/landing/index.html',
   'https://cdn.jsdelivr.net/gh/robotlegocatman/singlefile@main/landing/index.html'
@@ -38,7 +41,7 @@ export default {
     if (path.startsWith('/a/~w/')) return wisp(request, path.slice(6));
     // Outside servers through our domain (Achroma's API, Lumin), scrambled; any method, with its body.
     if (path.startsWith('/a/~x/') || path === '/a/~ai/chat') {
-      return fetch(ACHROMATIZE + path.slice(2), { method: request.method, headers: request.headers, body: read ? undefined : request.body });
+      return achromatize(env, ACHROMATIZE + path.slice(2), { method: request.method, headers: request.headers, body: read ? undefined : request.body });
     }
     // A game moved onto our domain (/a/~g/...) that asks for a root path of Achroma's server.
     if (path.startsWith('/games/v1/')) {
@@ -51,7 +54,7 @@ export default {
     if (path.startsWith('/a/')) {
       const rest = path.slice(2);
       if (read && (ACHROMATIZE_FILES.includes(rest) || rest.startsWith('/~mirror/') || rest.startsWith('/~d/') || rest.startsWith('/~i/') || rest === '/~build')) {
-        return fetch(ACHROMATIZE + rest + url.search, { method: request.method, headers: request.headers });
+        return achromatize(env, ACHROMATIZE + rest + url.search, { method: request.method, headers: request.headers });
       }
       // Once Achromatize's service worker is installed it answers /a/ itself; this is a first visit to a deep link.
       if (request.headers.get('sec-fetch-mode') === 'navigate') return new Response(null, { status: 307, headers: { location: '/a/' } });
