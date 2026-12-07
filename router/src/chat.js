@@ -54,6 +54,9 @@
  *   POST /~chat/avatar                           body: a picture up to MAX_AVATAR -> {avatar: key}; your profile picture
  *   POST /~chat/avatar/clear                     back to the letter
  *   POST /~chat/messages {..., reply_to: id}     a reply; the message shows a preview of the one it answers
+ *   POST /~chat/messages/react {id, emoji}       adds your reaction, or takes it away if it's there
+ *                                                -> {reactions}; live {event:"REACT", message_id, reactions}
+ *                                                reactions: [{emoji, count, users: [ids], names: [first few]}]
  *   POST /~chat/messages/edit {id, content}      change the text of your own message -> {event:"UPDATE"} for everyone
  *   Live: {event:"LOOK", user: {id, avatar, cosmetics, role}} when someone changes their picture or cosmetics;
  *   every message shows its sender's current picture and cosmetics.
@@ -136,6 +139,9 @@ const MAX_FILE = 25 * 1024 * 1024;
 const MAX_AVATAR = 1024 * 1024;
 const MAX_BANNER = 3 * 1024 * 1024;
 const MAX_BIO = 190;
+const MAX_REACTIONS = 20;  // different emoji on one message
+// One emoji (with skin tones, flags, keycaps and joined sequences), and nothing else.
+const EMOJI = /^(?=.*(\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3))[\p{Extended_Pictographic}\p{Emoji_Component}\u200D\uFE0F\u20E3]{1,16}$/u;
 const MAX_ATTACH = 4;
 const FILE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm', 'video/quicktime'];
 const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
@@ -284,6 +290,8 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '',
         position INTEGER NOT NULL, slowmode INTEGER NOT NULL DEFAULT 0, view_role TEXT NOT NULL DEFAULT 'member',
         post_role TEXT NOT NULL DEFAULT 'member');
+      CREATE TABLE IF NOT EXISTS reactions (message_id INTEGER NOT NULL, user_id TEXT NOT NULL, emoji TEXT NOT NULL,
+        created INTEGER NOT NULL, PRIMARY KEY (message_id, emoji, user_id));
       CREATE TABLE IF NOT EXISTS uploads (key TEXT PRIMARY KEY, user_id TEXT NOT NULL, channel TEXT NOT NULL, name TEXT NOT NULL,
         type TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, message_id INTEGER);
     `);
@@ -372,6 +380,7 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'messages') return this.history(user, url);
       if (POST && route === 'messages') return this.post(user, await this.body(request));
       if (POST && route === 'messages/edit') return this.editMessage(user, await this.body(request));
+      if (POST && route === 'messages/react') return this.react(user, await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
       if (POST && route === 'ticket') return this.ticket(user, await this.body(request));
       if (POST && route === '_upload') return this.uploadCheck(user, url);
@@ -671,7 +680,7 @@ export class LumenChat extends DurableObject {
     if (!row || !sameHex(await pbkdf2(String(body.password || ''), row.salt), row.hash)) return fail('Wrong password.', 403);
     this.purgeMessages(user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
-    for (const t of ['sessions', 'owned', 'redeemed']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
+    for (const t of ['sessions', 'owned', 'redeemed', 'reactions']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     this.sql.exec('DELETE FROM users WHERE id = ?', user.id);
     return json({ ok: true });
   }
@@ -784,7 +793,9 @@ export class LumenChat extends DurableObject {
   }
 
   // Deletes the stored files of the messages that match (do this before deleting the messages).
+  // Before messages are deleted: their files and reactions go too.
   dropMessageFiles(where, ...args) {
+    this.sql.exec(`DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE ${where})`, ...args);
     const keys = [];
     for (const m of this.sql.exec(`SELECT attachments FROM messages WHERE ${where} AND attachments != '[]'`, ...args).toArray()) {
       try { for (const a of JSON.parse(m.attachments)) keys.push(a.key); } catch (e) {}
@@ -810,13 +821,56 @@ export class LumenChat extends DurableObject {
       `SELECT * FROM (SELECT ${MESSAGE_COLS} ${MESSAGE_FROM} WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC`,
       room.id, limit
     ).toArray();
-    return json({ messages: rows.map(row) });
+    return json({ messages: this.withReactions(rows.map(row)) });
+  }
+
+  // Adds reactions to message rows: [{emoji, count, users, names}], in the order each emoji was first used.
+  withReactions(messages) {
+    const ids = messages.map(m => m.id);
+    const by = new Map(ids.map(id => [id, []]));
+    for (let i = 0; i < ids.length; i += 90) {
+      const part = ids.slice(i, i + 90);
+      const list = this.sql.exec(
+        `SELECT r.message_id, r.emoji, r.user_id, u.name FROM reactions r LEFT JOIN users u ON u.id = r.user_id
+         WHERE r.message_id IN (${part.map(() => '?').join(',')}) ORDER BY r.created, r.rowid`, ...part).toArray();
+      for (const r of list) {
+        const groups = by.get(r.message_id);
+        let g = groups.find(x => x.emoji === r.emoji);
+        if (!g) groups.push(g = { emoji: r.emoji, count: 0, users: [], names: [] });
+        g.count++;
+        g.users.push(r.user_id);
+        if (g.names.length < 15 && r.name) g.names.push(r.name);
+      }
+    }
+    for (const m of messages) m.reactions = by.get(m.id) || [];
+    return messages;
+  }
+
+  react(user, body) {
+    const msg = this.sql.exec('SELECT id, channel, type FROM messages WHERE id = ?', Number(body.id) || 0).toArray()[0];
+    if (!msg) return fail('That message is gone.', 404);
+    const room = this.room(user, msg.channel);
+    if (!room || room.id === FRIEND_BUS) return fail('You can’t react there.', 403);
+    if (user.timeout_until > Date.now()) return fail('You’re timed out until ' + when(user.timeout_until) + '.', 403);
+    const emoji = String(body.emoji || '').trim();
+    if (!EMOJI.test(emoji)) return fail('That isn’t an emoji.');
+    if (user.role !== 'owner' && this.limited('react:' + user.id, 20, 10e3)) return fail('You’re reacting too fast. Slow down a little.', 429);
+    const had = this.sql.exec('SELECT 1 FROM reactions WHERE message_id = ? AND emoji = ? AND user_id = ?', msg.id, emoji, user.id).toArray().length;
+    if (had) this.sql.exec('DELETE FROM reactions WHERE message_id = ? AND emoji = ? AND user_id = ?', msg.id, emoji, user.id);
+    else {
+      const kinds = this.sql.exec('SELECT COUNT(DISTINCT emoji) AS n, SUM(emoji = ?) AS here FROM reactions WHERE message_id = ?', emoji, msg.id).toArray()[0];
+      if (!kinds.here && kinds.n >= MAX_REACTIONS) return fail('That message has the most reactions it can have.', 409);
+      this.sql.exec('INSERT INTO reactions (message_id, user_id, emoji, created) VALUES (?, ?, ?, ?)', msg.id, user.id, emoji, Date.now());
+    }
+    const reactions = this.withReactions([{ id: msg.id }])[0].reactions;
+    this.broadcast(msg.channel, { event: 'REACT', message_id: msg.id, reactions });
+    return json({ reactions });
   }
 
   // One message as everyone sees it: the sender's current picture and cosmetics, and a preview of what it replies to.
   messageRow(id) {
     const r = this.sql.exec(`SELECT ${MESSAGE_COLS} ${MESSAGE_FROM} WHERE m.id = ?`, id).toArray()[0];
-    return r ? row(r) : null;
+    return r ? this.withReactions([row(r)])[0] : null;
   }
 
   editMessage(user, body) {
