@@ -5,10 +5,15 @@
  *   it shares it). The id points at a saved copy here: the localStorage keys starting lumen_ or staticProxy_.
  * - Browsers keep cookies apart per domain, so to join the domains up the page asks each of our other domains
  *   for a one-minute ticket, sending that domain's cookie along as a third-party cookie. Every domain this browser
- *   has used answers with its copy and when that copy was started. No domain is special: the oldest copy (from the
- *   first domain used) is home, and the page hands home's ticket to its own domain, which points its id at that
- *   copy (adding anything only it had). If a domain gets blocked, the rest still find each other.
- *   Browsers that block third-party cookies (Safari, Firefox) still share between links on the same domain.
+ *   has used answers with a ticket to its copy. The page hands all the tickets to its own domain (link), and every
+ *   copy found becomes one: the oldest (from the first domain used) is home, the others are folded into it and all
+ *   their ids point at it. No domain is special; if one gets blocked, the rest still find each other.
+ * - Where third-party cookies are blocked (school Chromebooks, Incognito, Safari, Firefox), the page notices (a test
+ *   cookie never comes back) and, once per domain, takes a quick trip of redirects through the other domains
+ *   (/~sync/hop): there each domain's cookie is first-party, so each adds its ticket, and the last one sends the
+ *   page back with the tickets after # in the address. Only domains that answered just before are visited.
+ * - Folding copies together keeps home's value for each key, except that a newer sign-in (lumen_chat_session) or a
+ *   newer value over a removed one wins.
  * - Last change wins, key by key. The page keeps the version of each key it has, so a load fetches only what
  *   changed. The cookie only goes to /~sync/ and only our own pages may call these (Origin is checked).
  *
@@ -31,6 +36,15 @@ const siteOf = host => {
   return SYNC_DOMAINS.find(d => host === d || host.endsWith('.' + d)) || null;
 };
 const isLocal = host => /^(localhost|127\.0\.0\.1)$/.test(host);
+const NEWEST_WINS = new Set(['lumen_chat_session']);
+// A stop on the trip: https://sync.<our domain>, or (testing) http://localhost:port / http://127.0.0.1:port.
+const hopStop = o => {
+  let u;
+  try { u = new URL(o); } catch (e) { return null; }
+  if (u.origin !== o) return null;
+  const site = siteOf(u.hostname);
+  return (u.protocol === 'https:' && site && u.hostname === 'sync.' + site) || (u.protocol === 'http:' && isLocal(u.hostname)) ? o : null;
+};
 
 export function syncOriginAllowed(origin) {
   let u;
@@ -47,6 +61,8 @@ export async function sync(request, env) {
     return new Response(null, { status: 204, headers: { ...cors, 'access-control-allow-methods': 'POST', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '86400' } });
   }
   const answer = (body, status) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...cors } });
+  // The trip of redirects is a normal page visit (no Origin); it only ever sends the browser on to our own pages.
+  if (request.method === 'GET' && new URL(request.url).pathname === '/~sync/hop') return env.CHAT.get(env.CHAT.idFromName('sync')).fetch(request);
   if (!allowed || request.method !== 'POST') return answer({ error: 'Not allowed.' }, 403);
   if (Number(request.headers.get('content-length') || 0) > MAX_BODY) return answer({ error: 'Too much data.' }, 413);
   const res = await env.CHAT.get(env.CHAT.idFromName('sync')).fetch(request);
@@ -95,13 +111,47 @@ export async function handleSync(obj, request, url) {
   let id = cookieValue(request.headers.get('cookie'), COOKIE);
   if (!/^[\w-]{32,64}$/.test(id)) id = '';
   const sentCookie = !!id;
-  // Asked for a ticket by a page on another domain, with no cookie here: this browser never used this domain.
-  if (route === 'ticket' && !sentCookie) return reply({ none: true });
-  if (!id) id = randomId(32);
   const site = siteOf(url.hostname);
-  headers['set-cookie'] = url.protocol === 'https:'
-    ? `${COOKIE}=${id}; Path=/~sync/; Max-Age=${COOKIE_AGE}; HttpOnly; Secure; SameSite=None${site ? '; Domain=' + site : ''}`
-    : `${COOKIE}=${id}; Path=/~sync/; Max-Age=${COOKIE_AGE}; HttpOnly; SameSite=Lax`;
+  const cookieAttrs = url.protocol === 'https:' ? `HttpOnly; Secure; SameSite=None${site ? '; Domain=' + site : ''}` : 'HttpOnly; SameSite=Lax';
+
+  // Asked for a ticket by a page on another domain, with no cookie here: either this browser never used this
+  // domain, or it blocks third-party cookies. A test cookie tells them apart: seen says whether it came back.
+  if (route === 'ticket' && !sentCookie) {
+    const seen = cookieValue(request.headers.get('cookie'), 'lsync_t') === '1';
+    if (!seen) headers['set-cookie'] = `lsync_t=1; Path=/~sync/; Max-Age=${COOKIE_AGE}; ${cookieAttrs}`;
+    return reply({ none: true, seen });
+  }
+
+  // A stop on the page's trip through our domains (third-party cookies blocked). This is a normal visit to this
+  // domain, so its own cookie came along: add a ticket to this browser's copy here, if it has one, then go on to
+  // the next stop, or back to the Lumen page with every ticket after # (never sent to a server).
+  if (route === 'hop') {
+    const p = url.searchParams;
+    let back = null;
+    try { back = new URL(p.get('r') || ''); } catch (e) {}
+    if (!back || back.pathname !== '/LumenProxy/' || !((back.protocol === 'https:' && siteOf(back.hostname)) || (back.protocol === 'http:' && isLocal(back.hostname)))) {
+      return reply({ error: 'Bad return address.' }, 400);
+    }
+    back.hash = '';
+    const next = (p.get('n') || '').split(',').filter(Boolean);
+    const tickets = (p.get('t') || '').split(',').filter(Boolean);
+    if (next.length > 6 || tickets.length > 6 || !next.every(hopStop) || !tickets.every(t => /^[\w-]{20,64}$/.test(t))) return reply({ error: 'Bad request.' }, 400);
+    if (sentCookie) {
+      const r = sql.exec('SELECT profile FROM sync_ids WHERE id_hash = ?', await sha256(id)).toArray()[0];
+      if (r) {
+        const t = randomId(24);
+        sql.exec('INSERT INTO sync_tickets (ticket_hash, profile, expires) VALUES (?, ?, ?)', await sha256(t), r.profile, now + 2 * TICKET_MS);
+        tickets.push(t);
+      }
+    }
+    const to = next.length
+      ? next[0] + '/~sync/hop?r=' + encodeURIComponent(back.href) + '&n=' + encodeURIComponent(next.slice(1).join(',')) + '&t=' + encodeURIComponent(tickets.join(','))
+      : back.href + '#lsync=' + (tickets.join(',') || '-');
+    return new Response(null, { status: 302, headers: { location: to, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } });
+  }
+
+  if (!id) id = randomId(32);
+  headers['set-cookie'] = `${COOKIE}=${id}; Path=/~sync/; Max-Age=${COOKIE_AGE}; ${cookieAttrs}`;
   const idHash = await sha256(id);
   let row = sql.exec('SELECT profile, touched FROM sync_ids WHERE id_hash = ?', idHash).toArray()[0] || null;
   if (row && now - row.touched > 24 * 3600 * 1000) sql.exec('UPDATE sync_ids SET touched = ? WHERE id_hash = ?', now, idHash);
@@ -169,33 +219,42 @@ export async function handleSync(obj, request, url) {
 
   // Asked by a page on another domain: a one-minute ticket to the copy this browser has here, and its age.
   if (route === 'ticket') {
-    if (!row) return reply({ none: true });
+    if (!row) return reply({ none: true, seen: true });
     const ticket = randomId(24);
     sql.exec('INSERT INTO sync_tickets (ticket_hash, profile, expires) VALUES (?, ?, ?)', await sha256(ticket), row.profile, now + TICKET_MS);
     tidy();
     return reply({ ticket, profile: row.profile, created: createdOf(row.profile) });
   }
 
-  // On the page's own domain: point this domain's id at the ticket's copy, adding the keys only this one had.
+  // On the page's own domain, with tickets from other domains: fold every copy found (this domain's and the
+  // tickets') into the oldest, and point all their ids at it. merged: whether anything was folded in.
   if (route === 'link') {
-    const ticketHash = await sha256(String(body.ticket || ''));
-    const t = sql.exec('SELECT profile, expires FROM sync_tickets WHERE ticket_hash = ?', ticketHash).toArray()[0];
-    sql.exec('DELETE FROM sync_tickets WHERE ticket_hash = ?', ticketHash);
-    if (!t || t.expires < now) return reply({ error: 'That ticket has expired.' }, 400);
-    if (row && row.profile === t.profile) return reply({ profile: t.profile, created: createdOf(t.profile) });
-    if (row) {
-      const old = row.profile;
-      sql.exec(`INSERT INTO sync_kv (profile, k, v, ver) SELECT ?, k, v, ver FROM sync_kv
-                WHERE profile = ? AND k NOT IN (SELECT k FROM sync_kv WHERE profile = ?)`, t.profile, old, t.profile);
-      sql.exec('UPDATE sync_ids SET profile = ?, touched = ? WHERE id_hash = ?', t.profile, now, idHash);
-      if (!sql.exec('SELECT 1 FROM sync_ids WHERE profile = ? LIMIT 1', old).toArray().length) {
-        sql.exec('DELETE FROM sync_kv WHERE profile = ?', old);
-        sql.exec('DELETE FROM sync_profiles WHERE profile = ?', old);
-      }
-    } else {
-      sql.exec('INSERT INTO sync_ids (id_hash, profile, touched) VALUES (?, ?, ?)', idHash, t.profile, now);
+    const list = (Array.isArray(body.tickets) ? body.tickets : [body.ticket]).slice(0, 8).map(String);
+    const found = [];
+    for (const t of list) {
+      const h = await sha256(t);
+      const r = sql.exec('SELECT profile, expires FROM sync_tickets WHERE ticket_hash = ?', h).toArray()[0];
+      sql.exec('DELETE FROM sync_tickets WHERE ticket_hash = ?', h);
+      if (r && r.expires >= now) found.push(r.profile);
     }
-    return reply({ profile: t.profile, created: createdOf(t.profile) });
+    if (!found.length) return reply({ error: 'Those tickets have expired.' }, 400);
+    const mine = profileNow();
+    const all = [...new Set([mine, ...found])].map(p => ({ p, created: createdOf(p) }))
+      .sort((a, b) => a.created - b.created || (a.p < b.p ? -1 : 1));
+    const home = all[0].p;
+    const have = new Map(sql.exec('SELECT k, v, ver FROM sync_kv WHERE profile = ?', home).toArray().map(r => [r.k, r]));
+    for (const { p } of all.slice(1)) {
+      for (const r of sql.exec('SELECT k, v, ver FROM sync_kv WHERE profile = ?', p).toArray()) {
+        const h = have.get(r.k);
+        if (h && !((h.v === null || NEWEST_WINS.has(r.k)) && r.ver > h.ver && r.v !== null)) continue;
+        sql.exec('INSERT INTO sync_kv (profile, k, v, ver) VALUES (?, ?, ?, ?) ON CONFLICT (profile, k) DO UPDATE SET v = excluded.v, ver = excluded.ver', home, r.k, r.v, r.ver);
+        have.set(r.k, r);
+      }
+      sql.exec('UPDATE sync_ids SET profile = ? WHERE profile = ?', home, p);
+      sql.exec('DELETE FROM sync_kv WHERE profile = ?', p);
+      sql.exec('DELETE FROM sync_profiles WHERE profile = ?', p);
+    }
+    return reply({ profile: home, created: createdOf(home), merged: all.length > 1 });
   }
 
   return reply({ error: 'Not found' }, 404);
