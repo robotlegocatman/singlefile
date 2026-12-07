@@ -5,12 +5,14 @@
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
  *   /a/...       -> Achromatize, from the singlefile Worker (index.svg at /a/, updater.js at /a/updater.js)
  *   /~chat/...   -> Lumen's chat server (accounts and live rooms), in this Worker: see chat.js
+ *   /~sync/...   -> Lumen's settings sync (one sign-in and settings for every link), in this Worker: see sync.js
  *   anything else -> Lumen, forwarded unchanged to the plain-feather Worker (as before)
  *
  * Achromatize lives under /a/ so its service worker (scope /a/) never touches Lumen's paths.
  */
 
 import { chat, LumenChat } from './chat.js';
+import { sync } from './sync.js';
 export { LumenChat };
 
 const LUMEN = 'https://plain-feather-4c3e.accaltaccalt6.workers.dev';
@@ -29,6 +31,7 @@ export default {
     const read = request.method === 'GET' || request.method === 'HEAD';
 
     if (path.startsWith('/~chat/')) return chat(request, env);
+    if (path.startsWith('/~sync/')) return sync(request, env);
 
     if (path === '/' && read) return landing(request);
 

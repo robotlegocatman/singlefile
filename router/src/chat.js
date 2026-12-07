@@ -85,6 +85,7 @@
  */
 
 import { DurableObject } from 'cloudflare:workers';
+import { handleSync } from './sync.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
@@ -399,6 +400,7 @@ export class LumenChat extends DurableObject {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/~sync/')) return handleSync(this, request, url);
     const route = url.pathname.replace(/^\/~chat\//, '');
     const ip = request.headers.get('x-lumen-ip') || request.headers.get('cf-connecting-ip') || '';
     const POST = request.method === 'POST', GET = request.method === 'GET';
