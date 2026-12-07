@@ -263,14 +263,14 @@
     <p class="note" id="cloakNote" role="status"></p>
   </div>
 
-  <footer>Press <b>1</b> to open Lumen.</footer>
+  <footer>Press <b>Enter</b> to open Lumen.</footer>
 </main>
 <script>
-  // Keys 1 and 2 open the matching choice.
+  // Enter (or 1) opens Lumen. A focused link or button keeps Enter for itself.
   document.addEventListener('keydown', function (e) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.target && /^(input|textarea|button)$/i.test(e.target.nodeName)) return;
-    var link = document.querySelectorAll('.choice')[e.key === '1' ? 0 : e.key === '2' ? 1 : -1];
+    if (e.target && /^(input|textarea|button|a)$/i.test(e.target.nodeName)) return;
+    var link = document.querySelectorAll('.choice')[e.key === 'Enter' || e.key === '1' ? 0 : -1];
     if (link) location.href = link.href;
   });
 
