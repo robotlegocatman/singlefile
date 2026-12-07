@@ -1,15 +1,18 @@
-// A mirror of trymy.poop.skin for Deno Deploy (<app>.<org>.deno.net): every request and WebSocket is passed
-// straight through, so the landing page, Lumen (pages, chat, proxying) and Achromatize all work at the
-// mirror's own address. Run locally with: deno run --allow-net --allow-env main.ts
+// A mirror of trymy.poop.skin: every request and WebSocket is passed straight through, so the landing page,
+// Lumen (pages, chat, proxying) and Achromatize all work at the mirror's own address. It runs on Hugging Face
+// Spaces (<name>.hf.space; see ../huggingface) and anywhere else Deno runs.
+// Run locally with: deno run --allow-net --allow-env main.ts
 //
 // Environment:
 //   ORIGIN       where to pass requests (default https://trymy.poop.skin)
 //   MIRROR_KEY   the router's MIRROR_KEY secret. With it, chat sees each visitor's own address instead of the
 //                mirror's (sign-up and login limits are per address). Without it, everything still works.
-//   PORT         local port (default 8000; Deno Deploy ignores it)
+//   PORT         port to listen on (default 8000; Hugging Face uses 7860)
+//   TRUST_FORWARDED=1  take the visitor's address from x-forwarded-for (only behind a host's own front proxy)
 
 const ORIGIN = (Deno.env.get('ORIGIN') || 'https://trymy.poop.skin').replace(/\/+$/, '');
 const MIRROR_KEY = Deno.env.get('MIRROR_KEY') || '';
+const TRUST_FORWARDED = Deno.env.get('TRUST_FORWARDED') === '1';
 const HOP = ['host', 'connection', 'keep-alive', 'upgrade', 'transfer-encoding', 'te', 'trailer', 'proxy-authorization', 'proxy-connection',
   'x-lumen-mirror-key', 'x-lumen-client-ip', 'cf-connecting-ip', 'x-forwarded-for', 'x-real-ip', 'forwarded'];
 
@@ -50,7 +53,9 @@ function relaySocket(req: Request, target: string): Response {
 Deno.serve({ port: Number(Deno.env.get('PORT') || 8000) }, async (req, info) => {
   const url = new URL(req.url);
   const target = ORIGIN + url.pathname + url.search;
-  const ip = (info.remoteAddr as Deno.NetAddr).hostname || '';
+  // Behind a host's own front proxy (Hugging Face), the visitor is the last address it added.
+  const forwarded = TRUST_FORWARDED ? (req.headers.get('x-forwarded-for') || '').split(',').map(s => s.trim()).filter(Boolean).pop() : '';
+  const ip = forwarded || (info.remoteAddr as Deno.NetAddr).hostname || '';
   if ((req.headers.get('upgrade') || '').toLowerCase() === 'websocket') return relaySocket(req, target);
 
   const read = req.method === 'GET' || req.method === 'HEAD';
