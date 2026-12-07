@@ -2,6 +2,7 @@
 // Pushing a change in router/ to main on GitHub deploys it automatically (Cloudflare Workers Builds: npm ci, then cf deploy).
 // By hand, from this folder: cf deploy   (set CLOUDFLARE_ACCOUNT_ID to the poop.skin account first)
 // CHAT: the LumenChat Durable Object (src/chat.js), with its own SQLite storage for accounts and messages.
+// FILES: the R2 bucket lumen-chat-files, for chat attachments and profile pictures.
 import { defineConfig, bindings, exports } from "cf/config";
 
 export default defineConfig({
@@ -14,6 +15,7 @@ export default defineConfig({
     },
     env: {
       CHAT: bindings.durableObject({ worker: "fancy-unit-4afd", exportName: "LumenChat" }),
+      FILES: bindings.r2({ name: "lumen-chat-files" }),
     },
   },
 });

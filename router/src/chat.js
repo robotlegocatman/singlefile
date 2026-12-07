@@ -47,6 +47,19 @@
  *   POST /~chat/wallet/redeem {code}             promo codes (PROMO_CODES below), once per account
  *   POST /~chat/shop/buy   {item}                pays from the balance, then equips it
  *   POST /~chat/shop/equip {category, item}      item null takes it off; {clear: true} takes everything off
+ * Files (stored in the R2 bucket FILES)
+ *   POST /~chat/upload?channel=<c>&name=<n>      body: the file (Content-Type and Content-Length set), up to MAX_FILE.
+ *                                                -> {file: {key, name, type, size}}; send it with POST messages
+ *                                                {channel, content, attachments: [key, ...]} within a day
+ *   POST /~chat/avatar                           body: a picture up to MAX_AVATAR -> {avatar: key}; your profile picture
+ *   POST /~chat/avatar/clear                     back to the letter
+ *   GET  /~chat/file/<key>                       the file itself (anyone with the link; keys can't be guessed)
+ * Calls (WebRTC; this server only passes the connection messages between people, the video goes person to person)
+ *   POST /~chat/messages {channel, type: "party"} starts a call: a message with party_id that people click to join
+ *   POST /~chat/ticket {call: party_id, muted, camOn}, then GET /~chat/ws?ticket=  -> {event:"CALL_STATE", participants}
+ *       then CALL_JOIN / CALL_UPDATE / CALL_LEAVE / SIGNAL {from, data} / CALL_END. Send {type:"signal", to, data},
+ *       {type:"state", muted, camOn} or {type:"leave"}. The call ends when the person who started it leaves, or
+ *       everyone does; its message becomes type "party_ended" (sent to the room as {event:"UPDATE", new}).
  */
 
 import { DurableObject } from 'cloudflare:workers';
@@ -94,7 +107,7 @@ const PBKDF2_ROUNDS = 100000;
 const START_LUX = 100;
 const DAILY_LUX = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const SLOTS = ['accessory', 'effect', 'tag', 'color'];
+const SLOTS = ['accessory', 'effect', 'tag', 'color', 'font'];
 const CATALOG = {
   acc_crown: ['accessory', 150], acc_santa: ['accessory', 140], acc_halo: ['accessory', 120], acc_cat: ['accessory', 100],
   acc_horns: ['accessory', 180], acc_antlers: ['accessory', 260], acc_valkyrie: ['accessory', 320],
@@ -104,8 +117,21 @@ const CATALOG = {
   tag_vip: ['tag', 200], tag_nova: ['tag', 150], tag_og: ['tag', 180], tag_cyber: ['tag', 140], tag_eclipse: ['tag', 170],
   tag_mythic: ['tag', 0, 'code'],
   col_gold: ['color', 120], col_cyan: ['color', 100], col_violet: ['color', 110], col_emerald: ['color', 100],
-  col_rose: ['color', 110], col_gradient: ['color', 250], col_exclusive_prism: ['color', 0, 'code']
+  col_rose: ['color', 110], col_gradient: ['color', 250], col_exclusive_prism: ['color', 0, 'code'],
+  font_slab: ['font', 80], font_mono: ['font', 80], font_comic: ['font', 100], font_modern: ['font', 100],
+  font_retro: ['font', 110], font_pixel: ['font', 120], font_script: ['font', 130], font_bubble: ['font', 140],
+  font_spooky: ['font', 150], font_arcade: ['font', 160]
 };
+
+// Files. Pictures, GIFs and videos only; served with their own type, never as a page.
+const MAX_FILE = 25 * 1024 * 1024;
+const MAX_AVATAR = 1024 * 1024;
+const MAX_ATTACH = 4;
+const FILE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm', 'video/quicktime'];
+const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const FILE_KEY = /^(f|pfp)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
+const mb = n => Math.round(n / 1048576) + ' MB';
+const cleanName = name => String(name || 'file').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+/, '').slice(-80) || 'file';
 // Promo codes: Lux plus items, once per account. Edit here to add or retire codes.
 const PROMO_CODES = {
   LIMITED500: { lux: 500, items: ['tag_mythic', 'acc_exclusive_antlers', 'fx_exclusive_prism', 'col_exclusive_prism'],
@@ -127,7 +153,75 @@ const CORS = {
 // Called by the router for every /~chat/ request.
 export function chat(request, env) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-  return env.CHAT.get(env.CHAT.idFromName('lumen')).fetch(request);
+  const url = new URL(request.url);
+  const path = url.pathname.slice('/~chat/'.length);
+  if ((request.method === 'GET' || request.method === 'HEAD') && path.startsWith('file/')) return serveFile(request, env, path.slice(5));
+  if (request.method === 'POST' && path === 'upload') return upload(request, env, url);
+  // Refuse an oversized profile picture here, before its body goes to the Durable Object.
+  if (request.method === 'POST' && path === 'avatar' && Number(request.headers.get('content-length') || 0) > MAX_AVATAR) {
+    return skipBody(request).then(() => fail('Profile pictures can be at most ' + mb(MAX_AVATAR) + '.', 413));
+  }
+  if (path.startsWith('_')) return fail('Not found', 404); // the Worker's own calls to the Durable Object
+  return room(env).fetch(request);
+}
+
+const room = env => env.CHAT.get(env.CHAT.idFromName('lumen'));
+
+// Read and throw away a request body that will not be used. Answering before the body is read
+// can break the connection, so the person gets a network error instead of the reason.
+async function skipBody(request) {
+  try {
+    const reader = request.body?.getReader();
+    if (reader) while (!(await reader.read()).done);
+  } catch {}
+}
+
+async function serveFile(request, env, key) {
+  try { key = decodeURIComponent(key); } catch (e) { return fail('Not found', 404); }
+  if (!FILE_KEY.test(key) || !env.FILES) return fail('Not found', 404);
+  const obj = await env.FILES.get(key, { range: request.headers, onlyIf: request.headers });
+  if (!obj) return fail('Not found', 404);
+  const headers = new Headers();
+  obj.writeHttpMetadata(headers);
+  headers.set('etag', obj.httpEtag);
+  headers.set('cache-control', 'public, max-age=31536000, immutable');
+  headers.set('x-content-type-options', 'nosniff');
+  headers.set('content-security-policy', "default-src 'none'; sandbox");
+  headers.set('access-control-allow-origin', '*');
+  headers.set('accept-ranges', 'bytes');
+  if (!('body' in obj)) return new Response(null, { status: 304, headers });
+  let status = 200;
+  if (obj.range && request.headers.has('range')) {
+    const r = obj.range;
+    const offset = r.suffix != null ? obj.size - r.suffix : (r.offset || 0);
+    const length = r.suffix != null ? r.suffix : (r.length != null ? r.length : obj.size - offset);
+    headers.set('content-range', 'bytes ' + offset + '-' + (offset + length - 1) + '/' + obj.size);
+    headers.set('content-length', String(length));
+    status = 206;
+  } else headers.set('content-length', String(obj.size));
+  return new Response(request.method === 'HEAD' ? null : obj.body, { status, headers });
+}
+
+// The file streams straight into R2 from here; the Durable Object only checks who may send what where.
+async function upload(request, env, url) {
+  const refuse = async (message, status) => { await skipBody(request); return fail(message, status); };
+  if (!env.FILES) return refuse('File uploads aren’t set up.', 503);
+  const type = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  const size = Number(request.headers.get('content-length') || 0);
+  if (!FILE_TYPES.includes(type)) return refuse('Only pictures, GIFs and videos (PNG, JPEG, GIF, WebP, MP4, WebM, MOV) can be sent.', 415);
+  if (!size || !request.body) return refuse('That file is empty.', 411);
+  if (size > MAX_FILE) return refuse('Files can be at most ' + mb(MAX_FILE) + '.', 413);
+  const check = new URL('/~chat/_upload', url);
+  check.search = new URLSearchParams({ channel: url.searchParams.get('channel') || '', name: cleanName(url.searchParams.get('name')), type, size: String(size) });
+  const ok = await room(env).fetch(new Request(check, { method: 'POST', headers: { authorization: request.headers.get('authorization') || '' } }));
+  if (!ok.ok) { await skipBody(request); return ok; }
+  const { file } = await ok.json();
+  try {
+    await env.FILES.put(file.key, request.body, { httpMetadata: { contentType: type, contentDisposition: 'inline; filename="' + file.name + '"' } });
+  } catch (e) {
+    return fail('The upload didn’t finish. Try again.', 502);
+  }
+  return json({ file });
 }
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
@@ -177,13 +271,19 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '',
         position INTEGER NOT NULL, slowmode INTEGER NOT NULL DEFAULT 0, view_role TEXT NOT NULL DEFAULT 'member',
         post_role TEXT NOT NULL DEFAULT 'member');
+      CREATE TABLE IF NOT EXISTS uploads (key TEXT PRIMARY KEY, user_id TEXT NOT NULL, channel TEXT NOT NULL, name TEXT NOT NULL,
+        type TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, message_id INTEGER);
     `);
     this.addColumns('users', {
       role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
-      lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'"
+      lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
+      avatar: 'TEXT'
     });
-    this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'" });
+    this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
+      attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT' });
+    this.addColumns('channels', { attachments: 'INTEGER NOT NULL DEFAULT 1' });
+    this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_party ON messages (party_id)');
     // One time: clear the accounts and messages made while testing the server, before Lumen used it.
     if (this.once('cleared-tests')) this.sql.exec('DELETE FROM messages; DELETE FROM sessions; DELETE FROM users');
     // One time: remove the three accounts from the browser test of Lumen's chat screen.
@@ -256,6 +356,9 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'messages') return this.post(user, await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
       if (POST && route === 'ticket') return this.ticket(user, await this.body(request));
+      if (POST && route === '_upload') return this.uploadCheck(user, url);
+      if (POST && route === 'avatar') return await this.setAvatar(user, request);
+      if (POST && route === 'avatar/clear') return this.clearAvatar(user);
 
       if (route.startsWith('mod/') || route.startsWith('admin/')) {
         const body = POST ? await this.body(request) : {};
@@ -297,7 +400,7 @@ export class LumenChat extends DurableObject {
     const token = this.bearer(request);
     if (!token) return null;
     return this.sql.exec(
-      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped
+      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped, u.avatar
        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, await sha256(token)
     ).toArray()[0] || null;
   }
@@ -334,7 +437,7 @@ export class LumenChat extends DurableObject {
   }
 
   public(u) {
-    const out = { id: u.id, username: u.name, role: u.role, rank: u.rank, perms: u.role === 'owner' ? ALL_PERMS : u.perms };
+    const out = { id: u.id, username: u.name, role: u.role, rank: u.rank, perms: u.role === 'owner' ? ALL_PERMS : u.perms, avatar: u.avatar || null };
     if (u.timeout_until > Date.now()) { out.timeoutUntil = u.timeout_until; out.timeoutReason = u.timeout_reason || ''; }
     return out;
   }
@@ -431,7 +534,7 @@ export class LumenChat extends DurableObject {
   channel(c, roles = this.roles()) {
     const rank = id => id === 'owner' ? OWNER_RANK : roles.has(id) ? roles.get(id).rank : OWNER_RANK;
     return { id: c.id, name: c.name, topic: c.topic, position: c.position, slowmode: c.slowmode,
-      viewRole: c.view_role, postRole: c.post_role, viewRank: rank(c.view_role), postRank: rank(c.post_role) };
+      viewRole: c.view_role, postRole: c.post_role, viewRank: rank(c.view_role), postRank: rank(c.post_role), attachments: c.attachments !== 0 };
   }
 
   editChannels(actor, body) {
@@ -450,8 +553,9 @@ export class LumenChat extends DurableObject {
       const base = /^(dm_|__)/.test(name) ? 'c-' + name : name;
       let id = base, n = 2;
       while (list.some(c => c.id === id)) id = base + '-' + n++;
-      this.sql.exec('INSERT INTO channels (id, name, topic, position, slowmode, view_role, post_role) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        id, name, topic, list.length ? Math.max(...list.map(c => c.position)) + 1 : 0, slowmode, roleIn(body.viewRole, 'member'), roleIn(body.postRole, 'member'));
+      this.sql.exec('INSERT INTO channels (id, name, topic, position, slowmode, view_role, post_role, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        id, name, topic, list.length ? Math.max(...list.map(c => c.position)) + 1 : 0, slowmode, roleIn(body.viewRole, 'member'), roleIn(body.postRole, 'member'),
+        body.attachments === false ? 0 : 1);
       this.log(actor, 'create channel', '#' + name, '');
       this.announceServer();
       return json({ ok: true, id, message: '#' + name + ' created.' });
@@ -460,15 +564,17 @@ export class LumenChat extends DurableObject {
     const ch = list.find(c => c.id === String(body.id || ''));
     if (!ch) return fail('No such channel.', 404);
     if (action === 'update') {
-      this.sql.exec('UPDATE channels SET name = ?, topic = ?, slowmode = ?, view_role = ?, post_role = ? WHERE id = ?',
+      const files = body.attachments == null ? ch.attachments : !!body.attachments;
+      this.sql.exec('UPDATE channels SET name = ?, topic = ?, slowmode = ?, view_role = ?, post_role = ?, attachments = ? WHERE id = ?',
         name || ch.name, body.topic == null ? ch.topic : topic, body.slowmode == null ? ch.slowmode : slowmode,
-        roleIn(body.viewRole, ch.viewRole), roleIn(body.postRole, ch.postRole), ch.id);
-      this.log(actor, 'edit channel', '#' + (name || ch.name), (slowmode ? 'slowmode ' + seconds(slowmode) : 'no slowmode'));
+        roleIn(body.viewRole, ch.viewRole), roleIn(body.postRole, ch.postRole), files ? 1 : 0, ch.id);
+      this.log(actor, 'edit channel', '#' + (name || ch.name), (slowmode ? 'slowmode ' + seconds(slowmode) : 'no slowmode') + (files ? '' : ', no files'));
       this.announceServer();
       return json({ ok: true, message: 'Saved #' + (name || ch.name) + '.' });
     }
     if (action === 'delete') {
       if (list.length <= 1) return fail('Keep at least one channel.');
+      this.dropMessageFiles('channel = ?', ch.id);
       this.sql.exec('DELETE FROM messages WHERE channel = ?', ch.id);
       this.sql.exec('DELETE FROM channels WHERE id = ?', ch.id);
       this.log(actor, 'delete channel', '#' + ch.name, '');
@@ -489,9 +595,9 @@ export class LumenChat extends DurableObject {
   // Who may use a room: a channel they can see, their own DMs, or the friend-request bus.
   room(user, channelId) {
     channelId = String(channelId || '');
-    if (channelId === FRIEND_BUS) return { id: FRIEND_BUS, special: true };
+    if (channelId === FRIEND_BUS) return { id: FRIEND_BUS, special: true, attachments: false };
     const dm = DM_RE.exec(channelId);
-    if (dm) return (dm[1] === user.id || dm[2] === user.id) ? { id: channelId, special: true } : null;
+    if (dm) return (dm[1] === user.id || dm[2] === user.id) ? { id: channelId, special: true, attachments: true } : null;
     const row = this.sql.exec('SELECT * FROM channels WHERE id = ?', channelId).toArray()[0];
     const c = row && this.channel(row);
     if (!c || c.viewRank > user.rank) return null;
@@ -543,6 +649,7 @@ export class LumenChat extends DurableObject {
     const row = this.sql.exec('SELECT salt, hash FROM users WHERE id = ?', user.id).toArray()[0];
     if (!row || !sameHex(await pbkdf2(String(body.password || ''), row.salt), row.hash)) return fail('Wrong password.', 403);
     this.purgeMessages(user.id);
+    this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || []));
     for (const t of ['sessions', 'owned', 'redeemed']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     this.sql.exec('DELETE FROM users WHERE id = ?', user.id);
     return json({ ok: true });
@@ -552,9 +659,82 @@ export class LumenChat extends DurableObject {
     const id = url.searchParams.get('id');
     const name = url.searchParams.get('name');
     let row;
-    if (id) row = this.sql.exec('SELECT id, name, role FROM users WHERE id = ?', id).toArray()[0];
-    else if (name) row = this.sql.exec('SELECT id, name, role FROM users WHERE name_key = ?', name.trim().toLowerCase()).toArray()[0];
-    return json({ profile: row ? { id: row.id, username: row.name, role: row.role } : null });
+    if (id) row = this.sql.exec('SELECT id, name, role, avatar FROM users WHERE id = ?', id).toArray()[0];
+    else if (name) row = this.sql.exec('SELECT id, name, role, avatar FROM users WHERE name_key = ?', name.trim().toLowerCase()).toArray()[0];
+    return json({ profile: row ? { id: row.id, username: row.name, role: row.role, avatar: row.avatar || null } : null });
+  }
+
+  async setAvatar(user, request) {
+    const refuse = async (message, status) => { await skipBody(request); return fail(message, status); };
+    if (!this.env.FILES) return refuse('Profile pictures aren’t set up.', 503);
+    const type = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!AVATAR_TYPES.includes(type)) return refuse('Profile pictures can be PNG, JPEG, GIF or WebP.', 415);
+    if (Number(request.headers.get('content-length') || 0) > MAX_AVATAR) return refuse('Profile pictures can be at most ' + mb(MAX_AVATAR) + '.', 413);
+    if (this.limited('avatar:' + user.id, 10, 600e3)) return refuse('Too many changes. Wait a few minutes.', 429);
+    const data = await request.arrayBuffer();
+    if (!data.byteLength) return fail('That picture is empty.');
+    if (data.byteLength > MAX_AVATAR) return fail('Profile pictures can be at most ' + mb(MAX_AVATAR) + '.', 413);
+    const key = 'pfp/' + user.id + '/' + crypto.randomUUID().slice(0, 8);
+    await this.env.FILES.put(key, data, { httpMetadata: { contentType: type } });
+    this.sql.exec('UPDATE users SET avatar = ? WHERE id = ?', key, user.id);
+    if (user.avatar) this.dropFiles([user.avatar]);
+    return json({ avatar: key });
+  }
+
+  clearAvatar(user) {
+    this.sql.exec('UPDATE users SET avatar = NULL WHERE id = ?', user.id);
+    if (user.avatar) this.dropFiles([user.avatar]);
+    return json({ avatar: null });
+  }
+
+  // Files ------------------------------------------------------------------------------------------------
+
+  // Before the Worker stores an upload: may this person send a file here? Returns the key to store it under.
+  uploadCheck(user, url) {
+    const room = this.room(user, url.searchParams.get('channel'));
+    if (!room || room.id === FRIEND_BUS) return fail('You can’t send files there.', 403);
+    if (!room.special && room.postRank > user.rank) return fail('Only some roles can post in #' + room.name + '.', 403);
+    if (!room.attachments) return fail('Files aren’t allowed in #' + room.name + '.', 403);
+    if (user.timeout_until > Date.now()) return fail('You’re timed out until ' + when(user.timeout_until) + '.', 403);
+    if (user.role !== 'owner' && this.limited('upload:' + user.id, 30, 600e3)) return fail('You’re sending files too fast. Wait a few minutes.', 429);
+    const type = url.searchParams.get('type'), size = Number(url.searchParams.get('size')) || 0;
+    if (!FILE_TYPES.includes(type) || size <= 0 || size > MAX_FILE) return fail('Bad file.');
+    const name = cleanName(url.searchParams.get('name'));
+    const key = 'f/' + crypto.randomUUID() + '/' + name;
+    this.sql.exec('INSERT INTO uploads (key, user_id, channel, name, type, size, created) VALUES (?, ?, ?, ?, ?, ?, ?)', key, user.id, room.id, name, type, size, Date.now());
+    // Files uploaded but never sent go after a day.
+    this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE message_id IS NULL AND created < ?', Date.now() - DAY_MS).toArray().map(r => r.key));
+    return json({ file: { key, name, type, size } });
+  }
+
+  // The files a message carries: uploaded by this person for this room, and not sent yet.
+  pendingFiles(user, room, keys) {
+    if (keys == null || (Array.isArray(keys) && !keys.length)) return [];
+    if (!Array.isArray(keys)) throw oops('Bad attachments.');
+    if (keys.length > MAX_ATTACH) throw oops('At most ' + MAX_ATTACH + ' files per message.');
+    if (!room.attachments) throw oops('Files aren’t allowed here.', 403);
+    return [...new Set(keys.map(String))].map(k => {
+      const f = this.sql.exec('SELECT key, name, type, size FROM uploads WHERE key = ? AND user_id = ? AND channel = ? AND message_id IS NULL', k, user.id, room.id).toArray()[0];
+      if (!f) throw oops('A file you attached is gone. Attach it again.');
+      return f;
+    });
+  }
+
+  // Deletes the stored files of the messages that match (do this before deleting the messages).
+  dropMessageFiles(where, ...args) {
+    const keys = [];
+    for (const m of this.sql.exec(`SELECT attachments FROM messages WHERE ${where} AND attachments != '[]'`, ...args).toArray()) {
+      try { for (const a of JSON.parse(m.attachments)) keys.push(a.key); } catch (e) {}
+    }
+    this.dropFiles(keys);
+  }
+
+  dropFiles(keys) {
+    keys = keys.filter(k => typeof k === 'string' && FILE_KEY.test(k));
+    if (!keys.length) return;
+    for (const k of keys) this.sql.exec('DELETE FROM uploads WHERE key = ?', k);
+    if (!this.env.FILES) return;
+    for (let i = 0; i < keys.length; i += 1000) this.ctx.waitUntil(this.env.FILES.delete(keys.slice(i, i + 1000)).catch(() => {}));
   }
 
   // Messages -----------------------------------------------------------------------------------------------
@@ -564,7 +744,8 @@ export class LumenChat extends DurableObject {
     if (!room) return fail('You can’t open that channel.', 403);
     const limit = Math.max(1, Math.min(200, parseInt(url.searchParams.get('limit'), 10) || 100));
     const rows = this.sql.exec(
-      'SELECT * FROM (SELECT * FROM messages WHERE channel = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC', room.id, limit
+      'SELECT * FROM (SELECT m.*, u.avatar AS avatar FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC',
+      room.id, limit
     ).toArray();
     return json({ messages: rows.map(row) });
   }
@@ -572,13 +753,16 @@ export class LumenChat extends DurableObject {
   post(user, body) {
     const room = this.room(user, body.channel);
     if (!room) return fail('You can’t post in that channel.', 403);
-    if (body.type && body.type !== 'text') return fail('Video parties aren’t available yet.', 400);
+    const type = body.type === 'party' ? 'party' : 'text';
+    if (body.type && body.type !== 'text' && body.type !== 'party') return fail('Unknown message type.');
+    if (type === 'party' && room.id === FRIEND_BUS) return fail('You can’t start a call there.');
     if (user.timeout_until > Date.now()) {
       return fail('You’re timed out until ' + when(user.timeout_until) + (user.timeout_reason ? ' (' + user.timeout_reason + ')' : '') + '.', 403);
     }
     if (!room.special && room.postRank > user.rank) return fail('Only some roles can post in #' + room.name + '.', 403);
-    const content = String(body.content || '').trim();
-    if (!content) return fail('Type a message first.');
+    const files = type === 'text' ? this.pendingFiles(user, room, body.attachments) : [];
+    const content = type === 'party' ? user.name + ' started a call' : String(body.content || '').trim();
+    if (!content && !files.length) return fail('Type a message first.');
     if (content.length > MAX_TEXT) return fail('Messages can be at most ' + MAX_TEXT + ' characters.');
     if (room.id === FRIEND_BUS) {
       // Friend requests: only about yourself.
@@ -594,16 +778,19 @@ export class LumenChat extends DurableObject {
     }
     if (user.role !== 'owner' && this.limited('msg:' + user.id, 8, 10e3)) return fail('You’re sending messages too fast. Slow down a little.', 429);
 
+    const partyId = type === 'party' ? 'party_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16) : null;
     const saved = this.sql.exec(
-      'INSERT INTO messages (channel, user_id, username, content, type, created, role, cosmetics) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
-      room.id, user.id, user.name, content, 'text', Date.now(), user.role, user.equipped || '{}'
+      'INSERT INTO messages (channel, user_id, username, content, type, created, role, cosmetics, attachments, party_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
+      room.id, user.id, user.name, content, type, Date.now(), user.role, user.equipped || '{}', JSON.stringify(files), partyId
     ).toArray()[0];
-    // Keep each room to its latest KEEP_PER_ROOM messages.
+    for (const f of files) this.sql.exec('UPDATE uploads SET message_id = ? WHERE key = ?', saved.id, f.key);
+    // Keep each room to its latest KEEP_PER_ROOM messages (and their files).
     if (saved.id % 50 === 0) {
-      this.sql.exec('DELETE FROM messages WHERE channel = ? AND id <= (SELECT id FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1 OFFSET ?)',
-        room.id, room.id, KEEP_PER_ROOM);
+      const cut = 'channel = ? AND id <= (SELECT id FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1 OFFSET ?)';
+      this.dropMessageFiles(cut, room.id, room.id, KEEP_PER_ROOM);
+      this.sql.exec('DELETE FROM messages WHERE ' + cut, room.id, room.id, KEEP_PER_ROOM);
     }
-    const message = row(saved);
+    const message = row({ ...saved, avatar: user.avatar });
     this.broadcast(room.id, { event: 'INSERT', new: message });
     return json({ message });
   }
@@ -628,6 +815,7 @@ export class LumenChat extends DurableObject {
       if (this.roleOf(msg.author_role || 'member').rank >= user.rank) return fail('You can’t delete messages from someone of your rank or higher.', 403);
       this.log(user, 'delete message', msg.username, '#' + msg.channel + ': ' + msg.content.slice(0, 200));
     }
+    this.dropMessageFiles('id = ?', msg.id);
     this.sql.exec('DELETE FROM messages WHERE id = ?', msg.id);
     this.broadcast(msg.channel, { event: 'DELETE', old: { id: msg.id, channel: msg.channel } });
     return json({ ok: true });
@@ -635,6 +823,7 @@ export class LumenChat extends DurableObject {
 
   purgeMessages(userId) {
     const gone = this.sql.exec('SELECT id, channel FROM messages WHERE user_id = ?', userId).toArray();
+    this.dropMessageFiles('user_id = ?', userId);
     this.sql.exec('DELETE FROM messages WHERE user_id = ?', userId);
     for (const m of gone) this.broadcast(m.channel, { event: 'DELETE', old: { id: m.id, channel: m.channel } });
     return gone.length;
@@ -805,12 +994,22 @@ export class LumenChat extends DurableObject {
 
   // WebSockets can't send an Authorization header, so the page first asks for a one-time ticket.
   ticket(user, body) {
-    const room = this.room(user, body.channel);
-    if (!room) return fail('You can’t open that channel.', 403);
+    let entry;
+    if (body.call) {
+      const party = this.sql.exec("SELECT channel, user_id, type FROM messages WHERE party_id = ?", String(body.call)).toArray()[0];
+      if (!party || party.type !== 'party') return fail('This call has ended.', 410);
+      if (!this.room(user, party.channel)) return fail('You can’t join that call.', 403);
+      entry = { user: user.id, name: user.name, avatar: user.avatar || null, call: String(body.call), host: party.user_id,
+        channel: party.channel, muted: !!body.muted, camOn: !!body.camOn };
+    } else {
+      const room = this.room(user, body.channel);
+      if (!room) return fail('You can’t open that channel.', 403);
+      entry = { user: user.id, channel: room.id };
+    }
     const now = Date.now();
     for (const [k, t] of this.tickets) if (t.until < now) this.tickets.delete(k);
     const ticket = randomToken();
-    this.tickets.set(ticket, { user: user.id, channel: room.id, until: now + 30e3 });
+    this.tickets.set(ticket, { ...entry, until: now + 30e3 });
     return json({ ticket });
   }
 
@@ -820,22 +1019,98 @@ export class LumenChat extends DurableObject {
     this.tickets.delete(url.searchParams.get('ticket') || '');
     if (!t || t.until < Date.now()) return fail('Ticket expired. Reconnect.', 401);
     const pair = new WebSocketPair();
+    if (t.call) return this.joinCall(pair, t);
     this.ctx.acceptWebSocket(pair[1], [t.channel]);
     pair[1].serializeAttachment({ user: t.user, channel: t.channel });
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
-  webSocketMessage() { /* the page only listens; "ping" is answered automatically */ }
-  webSocketClose(ws, code) { try { ws.close(code >= 3000 && code < 5000 ? code : 1000, 'bye'); } catch (e) {} }
+  joinCall(pair, t) {
+    const tag = 'call:' + t.call;
+    // The same person joining again (another tab): the old one drops out quietly.
+    for (const old of this.ctx.getWebSockets(tag)) {
+      const a = att(old);
+      if (a.user === t.user) { a.replaced = true; try { old.serializeAttachment(a); old.send(JSON.stringify({ event: 'CALL_REPLACED' })); old.close(4000, 'replaced'); } catch (e) {} }
+    }
+    this.ctx.acceptWebSocket(pair[1], [tag]);
+    const me = { user: t.user, name: t.name, avatar: t.avatar, call: t.call, host: t.host, channel: t.channel, muted: t.muted, camOn: t.camOn };
+    pair[1].serializeAttachment(me);
+    pair[1].send(JSON.stringify({ event: 'CALL_STATE', host: t.host, participants: this.callPeople(t.call).filter(p => p.user !== t.user) }));
+    this.callSend(t.call, { event: 'CALL_JOIN', participant: person(me) }, t.user);
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  callSockets(call) { return this.ctx.getWebSockets('call:' + call).filter(w => { const a = att(w); return !a.replaced && !a.left; }); }
+  callPeople(call) { return this.callSockets(call).map(w => person(att(w))); }
+  callSend(call, payload, except) {
+    const live = JSON.stringify(payload);
+    for (const w of this.callSockets(call)) if (att(w).user !== except) { try { w.send(live); } catch (e) {} }
+  }
+
+  // Calls only: connection messages for one person, and your mute / camera state for everyone.
+  webSocketMessage(ws, data) {
+    const me = att(ws);
+    if (!me.call || me.replaced || me.left || typeof data !== 'string' || data.length > 60000) return;
+    let msg;
+    try { msg = JSON.parse(data); } catch (e) { return; }
+    if (msg.type === 'signal' && typeof msg.to === 'string') {
+      const out = JSON.stringify({ event: 'SIGNAL', from: me.user, data: msg.data });
+      for (const w of this.callSockets(me.call)) if (att(w).user === msg.to) { try { w.send(out); } catch (e) {} }
+    } else if (msg.type === 'state') {
+      me.muted = !!msg.muted; me.camOn = !!msg.camOn;
+      ws.serializeAttachment(me);
+      this.callSend(me.call, { event: 'CALL_UPDATE', participant: person(me) }, me.user);
+    } else if (msg.type === 'leave') {
+      this.callLeft(ws, me);
+      try { ws.close(1000, 'left'); } catch (e) {}
+    }
+  }
+
+  webSocketClose(ws, code) {
+    const me = att(ws);
+    if (me.call) this.callLeft(ws, me);
+    try { ws.close(code >= 3000 && code < 5000 ? code : 1000, 'bye'); } catch (e) {}
+  }
+
+  webSocketError(ws) {
+    const me = att(ws);
+    if (me.call) this.callLeft(ws, me);
+  }
+
+  callLeft(ws, me) {
+    if (me.left || me.replaced) return;
+    me.left = true;
+    try { ws.serializeAttachment(me); } catch (e) {}
+    const rest = this.callSockets(me.call).filter(w => w !== ws);
+    this.callSend(me.call, { event: 'CALL_LEAVE', user: me.user }, me.user);
+    const hostHere = rest.some(w => att(w).user === me.host);
+    if (!rest.length || (me.user === me.host && !hostHere)) this.endCall(me.call);
+  }
+
+  endCall(call) {
+    const r = this.sql.exec("UPDATE messages SET type = 'party_ended' WHERE party_id = ? AND type = 'party' RETURNING *", call).toArray()[0];
+    if (r) this.broadcast(r.channel, { event: 'UPDATE', new: row(r) });
+    for (const w of this.ctx.getWebSockets('call:' + call)) {
+      const a = att(w);
+      if (a.left) continue;
+      a.left = true;
+      try { w.serializeAttachment(a); w.send(JSON.stringify({ event: 'CALL_END' })); w.close(4001, 'ended'); } catch (e) {}
+    }
+  }
 }
 
 // A message as Lumen's chat code expects it (Supabase's chat_messages columns), plus the sender's role and the
 // cosmetics they had on when they sent it.
 function row(r) {
-  let cosmetics = {};
+  let cosmetics = {}, attachments = [];
   try { cosmetics = JSON.parse(r.cosmetics || '{}'); } catch (e) {}
+  try { attachments = JSON.parse(r.attachments || '[]'); } catch (e) {}
   return {
     id: r.id, channel: r.channel, user_id: r.user_id, username: r.username, content: r.content,
-    type: r.type, party_id: null, created_at: new Date(r.created).toISOString(), role: r.role || 'member', cosmetics
+    type: r.type, party_id: r.party_id || null, created_at: new Date(r.created).toISOString(), role: r.role || 'member', cosmetics,
+    attachments, avatar: r.avatar || null
   };
 }
+
+function att(ws) { try { return ws.deserializeAttachment() || {}; } catch (e) { return {}; } }
+const person = a => ({ user: a.user, name: a.name, avatar: a.avatar || null, muted: !!a.muted, camOn: !!a.camOn });
