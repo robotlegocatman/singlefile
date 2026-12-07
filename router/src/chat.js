@@ -53,6 +53,10 @@
  *                                                {channel, content, attachments: [key, ...]} within a day
  *   POST /~chat/avatar                           body: a picture up to MAX_AVATAR -> {avatar: key}; your profile picture
  *   POST /~chat/avatar/clear                     back to the letter
+ *   POST /~chat/banner                           body: a picture up to MAX_BANNER -> {banner: key}; the picture across the top of your profile
+ *   POST /~chat/banner/clear                     back to the plain color
+ *   POST /~chat/profile/edit {bio, bannerColor}  bio up to MAX_BIO characters; bannerColor "#rrggbb" or null
+ *   GET  /~chat/profile?id= | ?name=             -> {profile}: username, role, avatar, banner, bannerColor, bio, cosmetics, joined
  *   GET  /~chat/file/<key>                       the file itself (anyone with the link; keys can't be guessed)
  * Calls (WebRTC; this server only passes the connection messages between people, the video goes person to person)
  *   POST /~chat/messages {channel, type: "party"} starts a call: a message with party_id that people click to join
@@ -126,10 +130,12 @@ const CATALOG = {
 // Files. Pictures, GIFs and videos only; served with their own type, never as a page.
 const MAX_FILE = 25 * 1024 * 1024;
 const MAX_AVATAR = 1024 * 1024;
+const MAX_BANNER = 3 * 1024 * 1024;
+const MAX_BIO = 190;
 const MAX_ATTACH = 4;
 const FILE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm', 'video/quicktime'];
 const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
-const FILE_KEY = /^(f|pfp)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
+const FILE_KEY = /^(f|pfp|banner)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
 const mb = n => Math.round(n / 1048576) + ' MB';
 const cleanName = name => String(name || 'file').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+/, '').slice(-80) || 'file';
 // Promo codes: Lux plus items, once per account. Edit here to add or retire codes.
@@ -160,6 +166,9 @@ export function chat(request, env) {
   // Refuse an oversized profile picture here, before its body goes to the Durable Object.
   if (request.method === 'POST' && path === 'avatar' && Number(request.headers.get('content-length') || 0) > MAX_AVATAR) {
     return skipBody(request).then(() => fail('Profile pictures can be at most ' + mb(MAX_AVATAR) + '.', 413));
+  }
+  if (request.method === 'POST' && path === 'banner' && Number(request.headers.get('content-length') || 0) > MAX_BANNER) {
+    return skipBody(request).then(() => fail('Banners can be at most ' + mb(MAX_BANNER) + '.', 413));
   }
   if (path.startsWith('_')) return fail('Not found', 404); // the Worker's own calls to the Durable Object
   return room(env).fetch(request);
@@ -278,7 +287,7 @@ export class LumenChat extends DurableObject {
       role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
-      avatar: 'TEXT'
+      avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''"
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT' });
@@ -299,6 +308,10 @@ export class LumenChat extends DurableObject {
       }
       DEFAULT_CHANNELS.forEach((c, i) => this.sql.exec('INSERT OR IGNORE INTO channels (id, name, topic, position) VALUES (?, ?, ?, ?)', c.id, c.name, c.topic, i));
       this.sql.exec("UPDATE users SET role = 'member' WHERE role = 'user'; UPDATE messages SET role = 'member' WHERE role = 'user'");
+    }
+    // One time: 21,000 Lux for robotlegocatman, asked for on 2026-12-06.
+    if (this.sql.exec('SELECT 1 FROM users WHERE id = ?', OWNER_IDS[0]).toArray().length && this.once('gift-21k-lux-robotlegocatman')) {
+      this.sql.exec('UPDATE users SET lux = lux + 21000 WHERE id = ?', OWNER_IDS[0]);
     }
     if (OWNER_IDS.length) this.sql.exec(`UPDATE users SET role = 'owner' WHERE id IN (${OWNER_IDS.map(() => '?').join(',')})`, ...OWNER_IDS);
     this.sql.exec(`UPDATE users SET role = 'member' WHERE role = 'owner' AND id NOT IN (${OWNER_IDS.map(() => '?').join(',') || "''"})`, ...OWNER_IDS);
@@ -359,6 +372,9 @@ export class LumenChat extends DurableObject {
       if (POST && route === '_upload') return this.uploadCheck(user, url);
       if (POST && route === 'avatar') return await this.setAvatar(user, request);
       if (POST && route === 'avatar/clear') return this.clearAvatar(user);
+      if (POST && route === 'banner') return await this.setBanner(user, request);
+      if (POST && route === 'banner/clear') return this.clearBanner(user);
+      if (POST && route === 'profile/edit') return this.editProfile(user, await this.body(request));
 
       if (route.startsWith('mod/') || route.startsWith('admin/')) {
         const body = POST ? await this.body(request) : {};
@@ -400,7 +416,7 @@ export class LumenChat extends DurableObject {
     const token = this.bearer(request);
     if (!token) return null;
     return this.sql.exec(
-      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped, u.avatar
+      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped, u.avatar, u.banner
        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, await sha256(token)
     ).toArray()[0] || null;
   }
@@ -649,7 +665,7 @@ export class LumenChat extends DurableObject {
     const row = this.sql.exec('SELECT salt, hash FROM users WHERE id = ?', user.id).toArray()[0];
     if (!row || !sameHex(await pbkdf2(String(body.password || ''), row.salt), row.hash)) return fail('Wrong password.', 403);
     this.purgeMessages(user.id);
-    this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || []));
+    this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
     for (const t of ['sessions', 'owned', 'redeemed']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     this.sql.exec('DELETE FROM users WHERE id = ?', user.id);
     return json({ ok: true });
@@ -658,28 +674,68 @@ export class LumenChat extends DurableObject {
   profile(url) {
     const id = url.searchParams.get('id');
     const name = url.searchParams.get('name');
+    const cols = 'id, name, role, avatar, banner, banner_color, bio, equipped, created';
     let row;
-    if (id) row = this.sql.exec('SELECT id, name, role, avatar FROM users WHERE id = ?', id).toArray()[0];
-    else if (name) row = this.sql.exec('SELECT id, name, role, avatar FROM users WHERE name_key = ?', name.trim().toLowerCase()).toArray()[0];
-    return json({ profile: row ? { id: row.id, username: row.name, role: row.role, avatar: row.avatar || null } : null });
+    if (id) row = this.sql.exec(`SELECT ${cols} FROM users WHERE id = ?`, id).toArray()[0];
+    else if (name) row = this.sql.exec(`SELECT ${cols} FROM users WHERE name_key = ?`, name.trim().toLowerCase()).toArray()[0];
+    if (!row) return json({ profile: null });
+    const role = this.roleOf(row.role);
+    let cosmetics = {};
+    try { cosmetics = JSON.parse(row.equipped || '{}'); } catch (e) {}
+    return json({ profile: {
+      id: row.id, username: row.name, role: role.id, roleName: role.name, roleColor: role.color,
+      avatar: row.avatar || null, banner: row.banner || null, bannerColor: row.banner_color || null, bio: row.bio || '',
+      cosmetics, joined: row.created
+    } });
   }
 
-  async setAvatar(user, request) {
+  // Profile pictures and banners: both are stored in FILES; the old one is removed when it changes.
+  async setPicture(user, request, kind) {
+    const pic = kind === 'banner'
+      ? { max: MAX_BANNER, label: 'Banners', column: 'banner', prefix: 'banner/' }
+      : { max: MAX_AVATAR, label: 'Profile pictures', column: 'avatar', prefix: 'pfp/' };
     const refuse = async (message, status) => { await skipBody(request); return fail(message, status); };
-    if (!this.env.FILES) return refuse('Profile pictures aren’t set up.', 503);
+    if (!this.env.FILES) return refuse(pic.label + ' aren’t set up.', 503);
     const type = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (!AVATAR_TYPES.includes(type)) return refuse('Profile pictures can be PNG, JPEG, GIF or WebP.', 415);
-    if (Number(request.headers.get('content-length') || 0) > MAX_AVATAR) return refuse('Profile pictures can be at most ' + mb(MAX_AVATAR) + '.', 413);
-    if (this.limited('avatar:' + user.id, 10, 600e3)) return refuse('Too many changes. Wait a few minutes.', 429);
+    if (!AVATAR_TYPES.includes(type)) return refuse(pic.label + ' can be PNG, JPEG, GIF or WebP.', 415);
+    if (Number(request.headers.get('content-length') || 0) > pic.max) return refuse(pic.label + ' can be at most ' + mb(pic.max) + '.', 413);
+    if (this.limited('picture:' + user.id, 10, 600e3)) return refuse('Too many changes. Wait a few minutes.', 429);
     const data = await request.arrayBuffer();
     if (!data.byteLength) return fail('That picture is empty.');
-    if (data.byteLength > MAX_AVATAR) return fail('Profile pictures can be at most ' + mb(MAX_AVATAR) + '.', 413);
-    const key = 'pfp/' + user.id + '/' + crypto.randomUUID().slice(0, 8);
+    if (data.byteLength > pic.max) return fail(pic.label + ' can be at most ' + mb(pic.max) + '.', 413);
+    const key = pic.prefix + user.id + '/' + crypto.randomUUID().slice(0, 8);
     await this.env.FILES.put(key, data, { httpMetadata: { contentType: type } });
-    this.sql.exec('UPDATE users SET avatar = ? WHERE id = ?', key, user.id);
-    if (user.avatar) this.dropFiles([user.avatar]);
-    return json({ avatar: key });
+    this.sql.exec(`UPDATE users SET ${pic.column} = ? WHERE id = ?`, key, user.id);
+    if (user[pic.column]) this.dropFiles([user[pic.column]]);
+    return json({ [pic.column]: key });
   }
+
+  setBanner(user, request) { return this.setPicture(user, request, 'banner'); }
+
+  clearBanner(user) {
+    this.sql.exec('UPDATE users SET banner = NULL WHERE id = ?', user.id);
+    if (user.banner) this.dropFiles([user.banner]);
+    return json({ banner: null });
+  }
+
+  editProfile(user, body) {
+    const sets = [], args = [];
+    if ('bio' in body) {
+      const bio = String(body.bio ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      if ([...bio].length > MAX_BIO) return fail('Your bio can be at most ' + MAX_BIO + ' characters.');
+      sets.push('bio = ?'); args.push(bio);
+    }
+    if ('bannerColor' in body) {
+      const c = body.bannerColor;
+      if (c !== null && !/^#[0-9a-f]{6}$/i.test(String(c))) return fail('Pick a color like #5865f2.');
+      sets.push('banner_color = ?'); args.push(c === null ? null : String(c).toLowerCase());
+    }
+    if (sets.length) this.sql.exec(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...args, user.id);
+    const row = this.sql.exec('SELECT bio, banner_color FROM users WHERE id = ?', user.id).toArray()[0];
+    return json({ bio: row.bio, bannerColor: row.banner_color });
+  }
+
+  setAvatar(user, request) { return this.setPicture(user, request, 'avatar'); }
 
   clearAvatar(user) {
     this.sql.exec('UPDATE users SET avatar = NULL WHERE id = ?', user.id);
