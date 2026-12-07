@@ -140,7 +140,7 @@
   .open svg { width: 16px; height: 16px; color: var(--accent); transition: transform .25s cubic-bezier(.2, .8, .2, 1); }
   .choice:hover .open svg, .choice:focus-visible .open svg { transform: translateX(4px); }
 
-  /* Latest GitHub commit of each repo, like Achromatize's home corner. */
+  /* Latest GitHub commit of Lumen's repo. */
   .build {
     margin-left: auto;
     font: 500 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -272,10 +272,10 @@
     if (link) location.href = link.href;
   });
 
-  // Each card's bottom-right corner: the latest commit of its GitHub repo (robotlegocatman/lumen and
-  // robotlegocatman/singlefile), read through this site (/a/~build) so it shows where GitHub is blocked.
+  // The card's bottom-right corner: the latest robotlegocatman/lumen commit, read through this site (/~build)
+  // so it shows where GitHub is blocked.
   document.querySelectorAll('.build[data-repo]').forEach(function (el) {
-    fetch('/a/~build?repo=' + el.getAttribute('data-repo'), { cache: 'no-store' })
+    fetch('/~build?repo=' + el.getAttribute('data-repo'), { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (j) {
         if (!j || !/^[0-9a-f]{40}$/.test(j.sha)) return;

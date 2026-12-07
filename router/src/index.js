@@ -3,12 +3,13 @@
  * routes; existing moderncentral.net subdomains are excluded routes) and on trymy.poop.skin (custom domain).
  *
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
- *   /a/...       -> Achromatize, from the singlefile Worker (index.svg at /a/, updater.js at /a/updater.js)
+ *   /~build      -> the latest GitHub commit of Lumen (the landing card's corner)
+ *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp.moderncentral.net (Lumen uses it)
+ *   /a/...       -> Achromatize was removed (2026-12-07). A leftover service worker gets one that removes itself;
+ *                   everything else there answers 410 here, without calling any other Worker.
  *   /~chat/...   -> Lumen's chat server (accounts and live rooms), in this Worker: see chat.js
  *   /~sync/...   -> Lumen's settings sync (one sign-in and settings for every link), in this Worker: see sync.js
  *   anything else -> Lumen, forwarded unchanged to the plain-feather Worker (as before)
- *
- * Achromatize lives under /a/ so its service worker (scope /a/) never touches Lumen's paths.
  */
 
 import { chat, LumenChat } from './chat.js';
@@ -16,16 +17,11 @@ import { sync } from './sync.js';
 export { LumenChat };
 
 const LUMEN = 'https://plain-feather-4c3e.accaltaccalt6.workers.dev';
-const ACHROMATIZE = 'https://singlefile.elliotloveslemonade.workers.dev';
-// Through the service binding (env.ACHROMATIZE) a request to the singlefile Worker isn't counted as a second
-// request against the free plan's daily limit, as a fetch to its public address is.
-const achromatize = (env, url, init) => env.ACHROMATIZE ? env.ACHROMATIZE.fetch(url, init) : fetch(url, init);
 const LANDING = [
   'https://raw.githubusercontent.com/robotlegocatman/singlefile/main/landing/index.html',
   'https://cdn.jsdelivr.net/gh/robotlegocatman/singlefile@main/landing/index.html'
 ];
 const CACHE_SECONDS = 300;
-const ACHROMATIZE_FILES = ['/', '/index.svg', '/updater.js'];
 
 export default {
   async fetch(request, env) {
@@ -37,29 +33,10 @@ export default {
     if (path.startsWith('/~sync/')) return sync(request, env);
 
     if (path === '/' && read) return landing(request);
+    if (path === '/~build' && read) return buildInfo(request);
 
     if (path.startsWith('/a/~w/')) return wisp(request, path.slice(6));
-    // Outside servers through our domain (Achroma's API, Lumin), scrambled; any method, with its body.
-    if (path.startsWith('/a/~x/') || path === '/a/~ai/chat') {
-      return achromatize(env, ACHROMATIZE + path.slice(2), { method: request.method, headers: request.headers, body: read ? undefined : request.body });
-    }
-    // A game moved onto our domain (/a/~g/...) that asks for a root path of Achroma's server.
-    if (path.startsWith('/games/v1/')) {
-      const headers = new Headers(request.headers);
-      headers.delete('host');
-      headers.delete('cookie');
-      return fetch('https://api.spf50krem.com' + path + url.search, { method: request.method, headers, body: read ? undefined : request.body });
-    }
-    if (path === '/a') return new Response(null, { status: 307, headers: { location: '/a/' + url.search } });
-    if (path.startsWith('/a/')) {
-      const rest = path.slice(2);
-      if (read && (ACHROMATIZE_FILES.includes(rest) || rest.startsWith('/~mirror/') || rest.startsWith('/~d/') || rest.startsWith('/~i/') || rest === '/~build')) {
-        return achromatize(env, ACHROMATIZE + rest + url.search, { method: request.method, headers: request.headers });
-      }
-      // Once Achromatize's service worker is installed it answers /a/ itself; this is a first visit to a deep link.
-      if (request.headers.get('sec-fetch-mode') === 'navigate') return new Response(null, { status: 307, headers: { location: '/a/' } });
-      return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
-    }
+    if (path === '/a' || path.startsWith('/a/')) return removed(request, path);
 
     const target = new URL(path + url.search, LUMEN);
     return fetch(new Request(target.toString(), {
@@ -73,7 +50,7 @@ export default {
 
 // Wisp through this site: /a/~w/ is a WebSocket passed straight on to our Wisp server, so a school filter
 // that blocks wisp.moderncentral.net (or WebSockets to it) but allows poop.skin still lets sites load.
-// Achromatize tries this route and the direct one and keeps whichever answers first.
+// Lumen tries this route and the direct one and keeps whichever answers first.
 const WISP = 'https://wisp.moderncentral.net/wisp/';
 function wisp(request, rest) {
   if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket') {
@@ -96,7 +73,59 @@ async function landing(request) {
     } catch (err) { /* try the next source */ }
   }
   // GitHub unreachable: still let people in.
-  return new Response('<!DOCTYPE html><meta charset="utf-8"><title>Choose a browser</title><body style="background:#050507;color:#eee;font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0"><p><a style="color:#60a5fa" href="/LumenProxy/">Lumen</a> &nbsp;·&nbsp; <a style="color:#a78bfa" href="/a/">Achromatize</a></p>', {
+  return new Response('<!DOCTYPE html><meta charset="utf-8"><title>Choose a browser</title><body style="background:#050507;color:#eee;font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0"><p><a style="color:#60a5fa" href="/LumenProxy/">Lumen</a></p>', {
     headers: { 'content-type': 'text/html; charset=utf-8' }
   });
+}
+
+// Achromatize (Achroma) is gone. A browser that still has its service worker (scope /a/, cache "ld-1") asks for
+// the worker's script again when someone opens it, or after a day; it gets this one instead. It deletes that
+// cache, unregisters itself and sends open Achromatize tabs to the landing page.
+const KILL_SWITCH = `self.addEventListener('install', function () { self.skipWaiting(); });
+self.addEventListener('activate', function (e) {
+  e.waitUntil(caches.delete('ld-1').catch(function () {}).then(function () {
+    return self.registration.unregister();
+  }).then(function () {
+    return self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  }).then(function (list) {
+    list.forEach(function (c) { if (new URL(c.url).pathname.indexOf('/a/') === 0) c.navigate('/').catch(function () {}); });
+  }));
+});
+`;
+const NO_STORE = { 'cache-control': 'no-store' };
+function removed(request, path) {
+  if (path === '/a/updater.js' || request.headers.get('service-worker') === 'script') {
+    return new Response(KILL_SWITCH, { headers: { ...NO_STORE, 'content-type': 'text/javascript; charset=utf-8' } });
+  }
+  if (request.headers.get('sec-fetch-mode') === 'navigate' || request.headers.get('sec-fetch-dest') === 'document') {
+    return new Response(null, { status: 307, headers: { ...NO_STORE, location: '/' } });
+  }
+  return new Response('Achromatize has been removed.', { status: 410, headers: { ...NO_STORE, 'content-type': 'text/plain; charset=utf-8' } });
+}
+
+// The landing card's corner: the latest commit of robotlegocatman/lumen, read here so it shows where GitHub
+// is blocked. GitHub's answer is cached for two minutes.
+const BUILD_REPOS = { lumen: 'robotlegocatman/lumen' };
+async function buildInfo(request) {
+  const repo = BUILD_REPOS[new URL(request.url).searchParams.get('repo') || 'lumen'];
+  const json = (body, status) => new Response(JSON.stringify(body), {
+    status, headers: { 'content-type': 'application/json', 'cache-control': status === 200 ? 'public, max-age=120' : 'no-store' }
+  });
+  if (!repo) return json({ error: 'unknown repo' }, 404);
+  let sha = null;
+  try {
+    const r = await fetch('https://github.com/' + repo + '.git/info/refs?service=git-upload-pack', {
+      headers: { 'user-agent': 'git/2.47.0' }, cf: { cacheTtl: 120, cacheEverything: true }
+    });
+    if (r.ok) { const m = (await r.text()).match(/([0-9a-f]{40}) refs\/heads\/main\n/); if (m) sha = m[1]; }
+  } catch (err) { /* try the API */ }
+  if (!sha) {
+    try {
+      const r = await fetch('https://api.github.com/repos/' + repo + '/commits/main', {
+        headers: { 'user-agent': 'poop-skin-router', accept: 'application/vnd.github.sha' }, cf: { cacheTtl: 120, cacheEverything: true }
+      });
+      if (r.ok) { const t = (await r.text()).trim(); if (/^[0-9a-f]{40}$/.test(t)) sha = t; }
+    } catch (err) { /* give up */ }
+  }
+  return sha ? json({ sha, repo }, 200) : json({ error: 'GitHub unreachable' }, 502);
 }
