@@ -165,6 +165,20 @@
   .cloak:hover svg, .cloak:focus-visible svg { color: var(--text); }
   .cloak:focus-visible { outline: 2px solid rgba(255, 255, 255, .5); outline-offset: 3px; }
   .cloak:active { transform: translateY(0); }
+  .action-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+  .newlink { display: none; width: min(560px, 100%); padding: 14px; border-radius: 16px; border: 1px solid var(--line);
+    background: rgba(255, 255, 255, .03); flex-direction: column; gap: 10px; }
+  .newlink.show { display: flex; }
+  .newlink-url { display: flex; gap: 8px; }
+  .newlink-url input { flex: 1; min-width: 0; height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: rgba(0, 0, 0, .35); color: var(--text); font: 500 14px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .newlink-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+  .newlink-btns button, .newlink-btns a { height: 36px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line);
+    background: rgba(255, 255, 255, .05); color: var(--text); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; text-decoration: none; }
+  .newlink-btns button:hover, .newlink-btns a:hover { background: rgba(255, 255, 255, .1); }
+  .newlink-btns .primary { background: var(--text); color: #050507; border-color: transparent; }
+  .newlink small { color: var(--faint); font-size: 12px; line-height: 1.45; }
   .note { min-height: 18px; color: var(--muted); font-size: 13px; text-align: center; }
   .note.warn { color: #fbbf24; }
 
@@ -250,10 +264,26 @@
   </nav>
 
   <div class="actions">
-    <button class="cloak" type="button" id="cloak">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/><path d="M7 6.5h.01M10 6.5h.01"/></svg>
-      Open in about:blank
-    </button>
+    <div class="action-row">
+      <button class="cloak" type="button" id="cloak">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/><path d="M7 6.5h.01M10 6.5h.01"/></svg>
+        Open in about:blank
+      </button>
+      <button class="cloak" type="button" id="newLinkBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        Get a new link
+      </button>
+    </div>
+    <div class="newlink" id="newLink" aria-live="polite">
+      <div class="newlink-url"><input id="newLinkUrl" type="text" readonly aria-label="Your new link"></div>
+      <div class="newlink-btns">
+        <button type="button" class="primary" id="newLinkCopy">Copy</button>
+        <a id="newLinkOpen" href="#" target="_blank" rel="noopener">Open</a>
+        <button type="button" id="newLinkAgain">Another one</button>
+        <button type="button" id="newLinkDomain"></button>
+      </div>
+      <small>Every link opens this same site, made just now. Share it, bookmark it, or make another if one gets blocked. Chat remembers your sign-in per link, so sign in again on a new one.</small>
+    </div>
     <p class="note" id="cloakNote" role="status"></p>
   </div>
 
@@ -281,6 +311,39 @@
       })
       .catch(function () {});
   });
+
+  // "Get a new link": a random name under one of our domains. The router answers on every name under them
+  // (wildcard routes), so a link works the moment it's made; nothing is created anywhere.
+  (function () {
+    var DOMAINS = ['poop.skin', 'moderncentral.net'];
+    var WORDS = ['maple', 'river', 'pixel', 'orbit', 'cedar', 'comet', 'delta', 'ember', 'frost', 'harbor', 'island', 'jade', 'lunar',
+      'meadow', 'nova', 'ocean', 'prism', 'quartz', 'raven', 'summit', 'tidal', 'umber', 'velvet', 'willow', 'zephyr', 'aspen',
+      'birch', 'coral', 'dune', 'flint', 'grove', 'hazel', 'iris', 'juniper', 'kelp', 'lotus', 'mesa', 'nectar', 'opal', 'pine'];
+    var here = DOMAINS.filter(function (d) { return location.hostname === d || location.hostname.slice(-d.length - 1) === '.' + d; })[0];
+    var domain = here || DOMAINS[0];
+    var box = document.getElementById('newLink'), input = document.getElementById('newLinkUrl');
+    var copyBtn = document.getElementById('newLinkCopy'), openLink = document.getElementById('newLinkOpen');
+    var domainBtn = document.getElementById('newLinkDomain');
+    function pick(list) { var a = new Uint32Array(1); crypto.getRandomValues(a); return list[a[0] % list.length]; }
+    function make() {
+      var n = new Uint32Array(1); crypto.getRandomValues(n);
+      var url = 'https://' + pick(WORDS) + '-' + pick(WORDS) + '-' + (10 + n[0] % 90) + '.' + domain + '/';
+      input.value = url;
+      openLink.href = url;
+      copyBtn.textContent = 'Copy';
+      domainBtn.textContent = 'Use .' + DOMAINS.filter(function (d) { return d !== domain; })[0];
+      box.classList.add('show');
+    }
+    document.getElementById('newLinkBtn').addEventListener('click', make);
+    document.getElementById('newLinkAgain').addEventListener('click', make);
+    domainBtn.addEventListener('click', function () { domain = DOMAINS.filter(function (d) { return d !== domain; })[0]; make(); });
+    input.addEventListener('focus', function () { input.select(); });
+    copyBtn.addEventListener('click', function () {
+      var done = function () { copyBtn.textContent = 'Copied!'; };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(input.value).then(done, function () { input.select(); document.execCommand('copy'); done(); });
+      else { input.select(); document.execCommand('copy'); done(); }
+    });
+  })();
 
   // About:blank cloak (like Lumen's): opens a new about:blank tab that shows this site in a full-screen
   // frame, so the address bar and history only show about:blank.
