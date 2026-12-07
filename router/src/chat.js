@@ -54,6 +54,13 @@
  *   POST /~chat/avatar                           body: a picture up to MAX_AVATAR -> {avatar: key}; your profile picture
  *   POST /~chat/avatar/clear                     back to the letter
  *   POST /~chat/messages {..., reply_to: id}     a reply; the message shows a preview of the one it answers
+ * Friends (saved on the server, private to the two people)
+ *   GET  /~chat/friends                          -> {friends, incoming, outgoing}: [{id, username, avatar, role, since|at}]
+ *   POST /~chat/friends/request {username}       a request; if they already asked you, you're friends now
+ *   POST /~chat/friends/accept|decline {id}      answer a request someone sent you
+ *   POST /~chat/friends/cancel {id}              take back a request you sent
+ *   POST /~chat/friends/remove {id}              stop being friends
+ *   Live: {event:"FRIENDS"} to both people's open pages whenever their friends or requests change.
  *   POST /~chat/messages/react {id, emoji}       adds your reaction, or takes it away if it's there
  *                                                -> {reactions}; live {event:"REACT", message_id, reactions}
  *                                                reactions: [{emoji, count, users: [ids], names: [first few]}]
@@ -139,7 +146,9 @@ const MAX_FILE = 25 * 1024 * 1024;
 const MAX_AVATAR = 1024 * 1024;
 const MAX_BANNER = 3 * 1024 * 1024;
 const MAX_BIO = 190;
-const MAX_REACTIONS = 20;  // different emoji on one message
+const MAX_REACTIONS = 20;
+const MAX_FRIENDS = 500;
+const MAX_PENDING = 50;    // requests you've sent that are still waiting  // different emoji on one message
 // One emoji (with skin tones, flags, keycaps and joined sequences), and nothing else.
 const EMOJI = /^(?=.*(\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3))[\p{Extended_Pictographic}\p{Emoji_Component}\u200D\uFE0F\u20E3]{1,16}$/u;
 const MAX_ATTACH = 4;
@@ -290,6 +299,11 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '',
         position INTEGER NOT NULL, slowmode INTEGER NOT NULL DEFAULT 0, view_role TEXT NOT NULL DEFAULT 'member',
         post_role TEXT NOT NULL DEFAULT 'member');
+      CREATE TABLE IF NOT EXISTS friends (a TEXT NOT NULL, b TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (a, b));
+      CREATE INDEX IF NOT EXISTS friends_by_b ON friends (b);
+      CREATE TABLE IF NOT EXISTS friend_requests (from_id TEXT NOT NULL, to_id TEXT NOT NULL, created INTEGER NOT NULL,
+        PRIMARY KEY (from_id, to_id));
+      CREATE INDEX IF NOT EXISTS friend_requests_to ON friend_requests (to_id);
       CREATE TABLE IF NOT EXISTS reactions (message_id INTEGER NOT NULL, user_id TEXT NOT NULL, emoji TEXT NOT NULL,
         created INTEGER NOT NULL, PRIMARY KEY (message_id, emoji, user_id));
       CREATE TABLE IF NOT EXISTS uploads (key TEXT PRIMARY KEY, user_id TEXT NOT NULL, channel TEXT NOT NULL, name TEXT NOT NULL,
@@ -321,6 +335,8 @@ export class LumenChat extends DurableObject {
       DEFAULT_CHANNELS.forEach((c, i) => this.sql.exec('INSERT OR IGNORE INTO channels (id, name, topic, position) VALUES (?, ?, ?, ?)', c.id, c.name, c.topic, i));
       this.sql.exec("UPDATE users SET role = 'member' WHERE role = 'user'; UPDATE messages SET role = 'member' WHERE role = 'user'");
     }
+    // One time: friends move from the old shared "friend bus" channel (which anyone could read) into their own tables.
+    if (this.once('friends-from-bus')) this.moveFriendBus();
     // One time: 21,000 Lux for robotlegocatman, asked for on 2026-12-06.
     if (this.sql.exec('SELECT 1 FROM users WHERE id = ?', OWNER_IDS[0]).toArray().length && this.once('gift-21k-lux-robotlegocatman')) {
       this.sql.exec('UPDATE users SET lux = lux + 21000 WHERE id = ?', OWNER_IDS[0]);
@@ -381,6 +397,8 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'messages') return this.post(user, await this.body(request));
       if (POST && route === 'messages/edit') return this.editMessage(user, await this.body(request));
       if (POST && route === 'messages/react') return this.react(user, await this.body(request));
+      if (GET && route === 'friends') return json(this.friendLists(user.id));
+      if (POST && route.startsWith('friends/')) return this.friendAction(user, route.slice(8), await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
       if (POST && route === 'ticket') return this.ticket(user, await this.body(request));
       if (POST && route === '_upload') return this.uploadCheck(user, url);
@@ -625,7 +643,7 @@ export class LumenChat extends DurableObject {
   // Who may use a room: a channel they can see, their own DMs, or the friend-request bus.
   room(user, channelId) {
     channelId = String(channelId || '');
-    if (channelId === FRIEND_BUS) return { id: FRIEND_BUS, special: true, attachments: false };
+    if (channelId === FRIEND_BUS) return null; // closed: friends have their own routes now
     const dm = DM_RE.exec(channelId);
     if (dm) return (dm[1] === user.id || dm[2] === user.id) ? { id: channelId, special: true, attachments: true } : null;
     const row = this.sql.exec('SELECT * FROM channels WHERE id = ?', channelId).toArray()[0];
@@ -681,6 +699,12 @@ export class LumenChat extends DurableObject {
     this.purgeMessages(user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
     for (const t of ['sessions', 'owned', 'redeemed', 'reactions']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
+    const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
+      UNION SELECT to_id FROM friend_requests WHERE from_id = ? UNION SELECT from_id FROM friend_requests WHERE to_id = ?`,
+      user.id, user.id, user.id, user.id).toArray().map(r => r.id);
+    this.sql.exec('DELETE FROM friends WHERE a = ? OR b = ?', user.id, user.id);
+    this.sql.exec('DELETE FROM friend_requests WHERE from_id = ? OR to_id = ?', user.id, user.id);
+    this.ctx.waitUntil(Promise.resolve().then(() => people.forEach(id => this.tellUser(id, { event: 'FRIENDS' }))));
     this.sql.exec('DELETE FROM users WHERE id = ?', user.id);
     return json({ ok: true });
   }
@@ -822,6 +846,117 @@ export class LumenChat extends DurableObject {
       room.id, limit
     ).toArray();
     return json({ messages: this.withReactions(rows.map(row)) });
+  }
+
+  // Friends -------------------------------------------------------------------------------------------------
+
+  friendLists(userId) {
+    const people = (sql, ...args) => this.sql.exec(sql, ...args).toArray().map(r => ({
+      id: r.id, username: r.name, avatar: r.avatar || null, role: r.role, [r.since !== undefined ? 'since' : 'at']: r.since !== undefined ? r.since : r.at
+    }));
+    return {
+      friends: people(`SELECT u.id, u.name, u.avatar, u.role, f.created AS since FROM friends f
+        JOIN users u ON u.id = CASE WHEN f.a = ? THEN f.b ELSE f.a END WHERE f.a = ? OR f.b = ? ORDER BY u.name_key`, userId, userId, userId),
+      incoming: people(`SELECT u.id, u.name, u.avatar, u.role, r.created AS at FROM friend_requests r JOIN users u ON u.id = r.from_id
+        WHERE r.to_id = ? ORDER BY r.created DESC`, userId),
+      outgoing: people(`SELECT u.id, u.name, u.avatar, u.role, r.created AS at FROM friend_requests r JOIN users u ON u.id = r.to_id
+        WHERE r.from_id = ? ORDER BY r.created DESC`, userId)
+    };
+  }
+
+  areFriends(x, y) {
+    const [a, b] = [x, y].sort();
+    return this.sql.exec('SELECT 1 FROM friends WHERE a = ? AND b = ?', a, b).toArray().length > 0;
+  }
+
+  makeFriends(x, y, at = Date.now()) {
+    const [a, b] = [x, y].sort();
+    this.sql.exec('DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)', x, y, y, x);
+    this.sql.exec('INSERT OR IGNORE INTO friends (a, b, created) VALUES (?, ?, ?)', a, b, at);
+  }
+
+  // Sends to every page someone has open (any channel).
+  tellUser(userId, payload) {
+    const live = JSON.stringify(payload);
+    for (const ws of this.ctx.getWebSockets()) {
+      if (att(ws).user === userId) { try { ws.send(live); } catch (e) {} }
+    }
+  }
+
+  friendAction(user, action, body) {
+    const done = (message, other) => {
+      if (other) this.tellUser(other, { event: 'FRIENDS' });
+      return json({ message, ...this.friendLists(user.id) });
+    };
+    if (action === 'request') {
+      const key = String(body.username || '').trim().replace(/^@/, '').toLowerCase();
+      if (!key) return fail('Type a username first.');
+      const them = this.sql.exec('SELECT id, name FROM users WHERE name_key = ?', key).toArray()[0];
+      if (!them) return fail('No one is called ' + String(body.username).trim() + '.', 404);
+      if (them.id === user.id) return fail('You can’t add yourself.');
+      if (this.areFriends(user.id, them.id)) return fail('You and ' + them.name + ' are already friends.', 409);
+      if (this.sql.exec('SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?', them.id, user.id).toArray().length) {
+        this.makeFriends(user.id, them.id);
+        return done('You and ' + them.name + ' are friends now!', them.id);
+      }
+      if (this.sql.exec('SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?', user.id, them.id).toArray().length) {
+        return fail('You already sent ' + them.name + ' a request.', 409);
+      }
+      if (user.role !== 'owner' && this.limited('friend:' + user.id, 20, 600e3)) return fail('You’re sending requests too fast. Wait a few minutes.', 429);
+      if (this.sql.exec('SELECT COUNT(*) AS n FROM friend_requests WHERE from_id = ?', user.id).toArray()[0].n >= MAX_PENDING) {
+        return fail('You have ' + MAX_PENDING + ' requests waiting. Cancel some first.', 409);
+      }
+      if (this.friendCount(user.id) >= MAX_FRIENDS) return fail('You have the most friends you can have (' + MAX_FRIENDS + ').', 409);
+      this.sql.exec('INSERT INTO friend_requests (from_id, to_id, created) VALUES (?, ?, ?)', user.id, them.id, Date.now());
+      return done('Request sent to ' + them.name + '!', them.id);
+    }
+    const id = String(body.id || '');
+    if (!IS_ID.test(id)) return fail('Who?');
+    const name = (this.sql.exec('SELECT name FROM users WHERE id = ?', id).toArray()[0] || {}).name || 'them';
+    if (action === 'accept') {
+      if (!this.sql.exec('SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?', id, user.id).toArray().length) return fail('That request is gone.', 404);
+      if (this.friendCount(user.id) >= MAX_FRIENDS) return fail('You have the most friends you can have (' + MAX_FRIENDS + ').', 409);
+      this.makeFriends(user.id, id);
+      return done('You and ' + name + ' are friends now!', id);
+    }
+    if (action === 'decline') {
+      this.sql.exec('DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?', id, user.id);
+      return done('Request declined.', id);
+    }
+    if (action === 'cancel') {
+      this.sql.exec('DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?', user.id, id);
+      return done('Request cancelled.', id);
+    }
+    if (action === 'remove') {
+      const [a, b] = [user.id, id].sort();
+      this.sql.exec('DELETE FROM friends WHERE a = ? AND b = ?', a, b);
+      return done('Removed ' + name + ' from your friends.', id);
+    }
+    return fail('Not found', 404);
+  }
+
+  friendCount(userId) {
+    return this.sql.exec('SELECT COUNT(*) AS n FROM friends WHERE a = ? OR b = ?', userId, userId).toArray()[0].n;
+  }
+
+  // The old way: requests and accepts were JSON messages in one channel everyone could read. Replays them in
+  // order into the new tables (only for accounts that still exist), then deletes them.
+  moveFriendBus() {
+    const exists = new Set(this.sql.exec('SELECT id FROM users').toArray().map(r => r.id));
+    for (const m of this.sql.exec('SELECT content, user_id, created FROM messages WHERE channel = ? ORDER BY id', FRIEND_BUS).toArray()) {
+      let p;
+      try { p = JSON.parse(m.content); } catch (e) { continue; }
+      if (!p || p.from_id !== m.user_id || !exists.has(p.from_id) || !exists.has(p.to_id) || p.from_id === p.to_id) continue;
+      // An accept only counts if it answers a real request (the old channel let anyone post one).
+      if (p.event === 'friend_accept') {
+        if (this.sql.exec('SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?', p.to_id, p.from_id).toArray().length) this.makeFriends(p.from_id, p.to_id, m.created);
+      } else if (p.event === 'friend_request' && !this.areFriends(p.from_id, p.to_id)) {
+        const back = this.sql.exec('SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?', p.to_id, p.from_id).toArray().length;
+        if (back) this.makeFriends(p.from_id, p.to_id, m.created);
+        else this.sql.exec('INSERT OR IGNORE INTO friend_requests (from_id, to_id, created) VALUES (?, ?, ?)', p.from_id, p.to_id, m.created);
+      }
+    }
+    this.sql.exec('DELETE FROM messages WHERE channel = ?', FRIEND_BUS);
   }
 
   // Adds reactions to message rows: [{emoji, count, users, names}], in the order each emoji was first used.
