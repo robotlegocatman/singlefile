@@ -164,6 +164,9 @@ const FILE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video
 const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 const FILE_KEY = /^(f|pfp|banner)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
 const mb = n => Math.round(n / 1048576) + ' MB';
+// R2 keeps 10 GB free each month and bills past that, so new files stop a little before it.
+const FILES_CAP = 9 * 1000 ** 3;
+const STORAGE_FULL = 'Lumen’s file storage is full right now, so new files can’t be sent. Messages still work.';
 const cleanName = name => String(name || 'file').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+/, '').slice(-80) || 'file';
 // The first promo codes. They were copied into the promo_codes table once; codes are managed on /LumenProxy/codes/ now.
 const PROMO_CODES = {
@@ -332,6 +335,7 @@ export class LumenChat extends DurableObject {
         created INTEGER NOT NULL, PRIMARY KEY (message_id, emoji, user_id));
       CREATE TABLE IF NOT EXISTS uploads (key TEXT PRIMARY KEY, user_id TEXT NOT NULL, channel TEXT NOT NULL, name TEXT NOT NULL,
         type TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, message_id INTEGER);
+      CREATE TABLE IF NOT EXISTS file_sizes (key TEXT PRIMARY KEY, size INTEGER NOT NULL);
     `);
     this.addColumns('users', {
       role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
@@ -434,7 +438,7 @@ export class LumenChat extends DurableObject {
       if (POST && route.startsWith('friends/')) return this.friendAction(user, route.slice(8), await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
       if (POST && route === 'ticket') return this.ticket(user, await this.body(request));
-      if (POST && route === '_upload') return this.uploadCheck(user, url);
+      if (POST && route === '_upload') return await this.uploadCheck(user, url);
       if (POST && route === 'avatar') return await this.setAvatar(user, request);
       if (POST && route === 'avatar/clear') return this.clearAvatar(user);
       if (POST && route === 'banner') return await this.setBanner(user, request);
@@ -789,8 +793,10 @@ export class LumenChat extends DurableObject {
     const data = await request.arrayBuffer();
     if (!data.byteLength) return fail('That picture is empty.');
     if (data.byteLength > pic.max) return fail(pic.label + ' can be at most ' + mb(pic.max) + '.', 413);
+    if (await this.storedBytes() + data.byteLength > FILES_CAP) return fail('Lumen’s file storage is full right now, so ' + pic.label.toLowerCase() + ' can’t be changed.', 507);
     const key = pic.prefix + user.id + '/' + crypto.randomUUID().slice(0, 8);
     await this.env.FILES.put(key, data, { httpMetadata: { contentType: type } });
+    this.sql.exec('INSERT OR REPLACE INTO file_sizes (key, size) VALUES (?, ?)', key, data.byteLength);
     this.sql.exec(`UPDATE users SET ${pic.column} = ? WHERE id = ?`, key, user.id);
     if (user[pic.column]) this.dropFiles([user[pic.column]]);
     if (pic.column === 'avatar') this.announceLook(user.id);
@@ -834,7 +840,7 @@ export class LumenChat extends DurableObject {
   // Files ------------------------------------------------------------------------------------------------
 
   // Before the Worker stores an upload: may this person send a file here? Returns the key to store it under.
-  uploadCheck(user, url) {
+  async uploadCheck(user, url) {
     const room = this.room(user, url.searchParams.get('channel'));
     if (!room) return this.roomFail(user, url.searchParams.get('channel'), 'You can’t send files there.');
     if (!room.special && room.postRank > user.rank) return fail('Only some roles can post in #' + room.name + '.', 403);
@@ -843,6 +849,7 @@ export class LumenChat extends DurableObject {
     if (user.role !== 'owner' && this.limited('upload:' + user.id, 30, 600e3)) return fail('You’re sending files too fast. Wait a few minutes.', 429);
     const type = url.searchParams.get('type'), size = Number(url.searchParams.get('size')) || 0;
     if (!FILE_TYPES.includes(type) || size <= 0 || size > MAX_FILE) return fail('Bad file.');
+    if (await this.storedBytes() + size > FILES_CAP) return fail(STORAGE_FULL, 507);
     const name = cleanName(url.searchParams.get('name'));
     const key = 'f/' + crypto.randomUUID() + '/' + name;
     this.sql.exec('INSERT INTO uploads (key, user_id, channel, name, type, size, created) VALUES (?, ?, ?, ?, ?, ?, ?)', key, user.id, room.id, name, type, size, Date.now());
@@ -875,10 +882,35 @@ export class LumenChat extends DurableObject {
     this.dropFiles(keys);
   }
 
+  // Bytes kept in FILES: attachments (their sizes are in uploads, counted from the moment they're allowed, so two
+  // uploads at once can't both squeeze in) plus everything else (file_sizes: profile pictures, banners). The first
+  // time, the bucket is listed once to size the files stored before this was counted.
+  async storedBytes() {
+    if (this.env.FILES && !this.sql.exec("SELECT 1 FROM meta WHERE k = 'files-sized'").toArray().length) {
+      this.sizing = this.sizing || (async () => {
+        let cursor;
+        do {
+          const page = await this.env.FILES.list({ cursor, limit: 1000 });
+          for (const o of page.objects) {
+            if (!this.sql.exec('SELECT 1 FROM uploads WHERE key = ?', o.key).toArray().length) {
+              this.sql.exec('INSERT OR IGNORE INTO file_sizes (key, size) VALUES (?, ?)', o.key, o.size);
+            }
+          }
+          cursor = page.truncated ? page.cursor : undefined;
+        } while (cursor);
+        this.sql.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('files-sized', '1')");
+      })().finally(() => { this.sizing = null; });
+      await this.sizing;
+    }
+    const a = this.sql.exec('SELECT COALESCE(SUM(size), 0) AS n FROM uploads').one().n;
+    const b = this.sql.exec('SELECT COALESCE(SUM(size), 0) AS n FROM file_sizes').one().n;
+    return a + b;
+  }
+
   dropFiles(keys) {
     keys = keys.filter(k => typeof k === 'string' && FILE_KEY.test(k));
     if (!keys.length) return;
-    for (const k of keys) this.sql.exec('DELETE FROM uploads WHERE key = ?', k);
+    for (const k of keys) { this.sql.exec('DELETE FROM uploads WHERE key = ?', k); this.sql.exec('DELETE FROM file_sizes WHERE key = ?', k); }
     if (!this.env.FILES) return;
     for (let i = 0; i < keys.length; i += 1000) this.ctx.waitUntil(this.env.FILES.delete(keys.slice(i, i + 1000)).catch(() => {}));
   }
