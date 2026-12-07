@@ -315,7 +315,7 @@
   // "Get a new link": a random name under one of our domains. The router answers on every name under them
   // (wildcard routes), so a link works the moment it's made; nothing is created anywhere.
   (function () {
-    var DOMAINS = ['poop.skin', 'moderncentral.net'];
+    var DOMAINS = ['poop.skin', 'moderncentral.net', 'unitreview.website', 'spellingdrills.site', 'notecardhub.space', 'graphingnotes.online'];
     var WORDS = ['maple', 'river', 'pixel', 'orbit', 'cedar', 'comet', 'delta', 'ember', 'frost', 'harbor', 'island', 'jade', 'lunar',
       'meadow', 'nova', 'ocean', 'prism', 'quartz', 'raven', 'summit', 'tidal', 'umber', 'velvet', 'willow', 'zephyr', 'aspen',
       'birch', 'coral', 'dune', 'flint', 'grove', 'hazel', 'iris', 'juniper', 'kelp', 'lotus', 'mesa', 'nectar', 'opal', 'pine'];
@@ -331,12 +331,13 @@
       input.value = url;
       openLink.href = url;
       copyBtn.textContent = 'Copy';
-      domainBtn.textContent = 'Use .' + DOMAINS.filter(function (d) { return d !== domain; })[0];
+      domainBtn.textContent = 'Try .' + nextDomain();
       box.classList.add('show');
     }
     document.getElementById('newLinkBtn').addEventListener('click', make);
     document.getElementById('newLinkAgain').addEventListener('click', make);
-    domainBtn.addEventListener('click', function () { domain = DOMAINS.filter(function (d) { return d !== domain; })[0]; make(); });
+    function nextDomain() { return DOMAINS[(DOMAINS.indexOf(domain) + 1) % DOMAINS.length]; }
+    domainBtn.addEventListener('click', function () { domain = nextDomain(); make(); });
     input.addEventListener('focus', function () { input.select(); });
     copyBtn.addEventListener('click', function () {
       var done = function () { copyBtn.textContent = 'Copied!'; };

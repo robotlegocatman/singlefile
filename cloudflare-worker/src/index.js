@@ -262,7 +262,7 @@ async function outside(request, token) {
 // account's Workers AI allowance isn't open to everyone.
 const AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const AI_SYSTEM = 'You are Achromatize AI, a helpful, friendly assistant. Answer clearly. Use Markdown when it helps (lists, code blocks).';
-const ourOrigin = o => /^https:\/\/([a-z0-9-]+\.)*(?:poop\.skin|moderncentral\.net)$/i.test(o) || o === 'https://singlefile.elliotloveslemonade.workers.dev';
+const ourOrigin = o => /^https:\/\/([a-z0-9-]+\.)*(?:poop\.skin|moderncentral\.net|unitreview\.website|spellingdrills\.site|notecardhub\.space|graphingnotes\.online)$/i.test(o) || o === 'https://singlefile.elliotloveslemonade.workers.dev';
 
 function textOf(content) {
   if (typeof content === 'string') return content;

@@ -1,4 +1,5 @@
-/* fancy-unit-4afd: the poop.skin router. It runs on every *.poop.skin and *.moderncentral.net name (wildcard
+/* fancy-unit-4afd: the poop.skin router. It runs on every name under poop.skin, moderncentral.net, unitreview.website,
+ * spellingdrills.site, notecardhub.space and graphingnotes.online (wildcard
  * routes; existing moderncentral.net subdomains are excluded routes) and on trymy.poop.skin (custom domain).
  *
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
