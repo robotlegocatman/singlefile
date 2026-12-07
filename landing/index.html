@@ -280,7 +280,6 @@
         <button type="button" class="primary" id="newLinkCopy">Copy</button>
         <a id="newLinkOpen" href="#" target="_blank" rel="noopener">Open</a>
         <button type="button" id="newLinkAgain">Another one</button>
-        <button type="button" id="newLinkDomain"></button>
       </div>
       <small>Every link opens this same site, made just now. Share it, bookmark it, or make another if one gets blocked. Chat remembers your sign-in per link, so sign in again on a new one.</small>
     </div>
@@ -319,25 +318,23 @@
     var WORDS = ['maple', 'river', 'pixel', 'orbit', 'cedar', 'comet', 'delta', 'ember', 'frost', 'harbor', 'island', 'jade', 'lunar',
       'meadow', 'nova', 'ocean', 'prism', 'quartz', 'raven', 'summit', 'tidal', 'umber', 'velvet', 'willow', 'zephyr', 'aspen',
       'birch', 'coral', 'dune', 'flint', 'grove', 'hazel', 'iris', 'juniper', 'kelp', 'lotus', 'mesa', 'nectar', 'opal', 'pine'];
-    var here = DOMAINS.filter(function (d) { return location.hostname === d || location.hostname.slice(-d.length - 1) === '.' + d; })[0];
-    var domain = here || DOMAINS[0];
+    var lastDomain = null;
     var box = document.getElementById('newLink'), input = document.getElementById('newLinkUrl');
     var copyBtn = document.getElementById('newLinkCopy'), openLink = document.getElementById('newLinkOpen');
-    var domainBtn = document.getElementById('newLinkDomain');
     function pick(list) { var a = new Uint32Array(1); crypto.getRandomValues(a); return list[a[0] % list.length]; }
     function make() {
       var n = new Uint32Array(1); crypto.getRandomValues(n);
+      // A random domain each time, never the same one twice in a row.
+      var domain = pick(DOMAINS.filter(function (d) { return d !== lastDomain; }));
+      lastDomain = domain;
       var url = 'https://' + pick(WORDS) + '-' + pick(WORDS) + '-' + (10 + n[0] % 90) + '.' + domain + '/';
       input.value = url;
       openLink.href = url;
       copyBtn.textContent = 'Copy';
-      domainBtn.textContent = 'Try .' + nextDomain();
       box.classList.add('show');
     }
     document.getElementById('newLinkBtn').addEventListener('click', make);
     document.getElementById('newLinkAgain').addEventListener('click', make);
-    function nextDomain() { return DOMAINS[(DOMAINS.indexOf(domain) + 1) % DOMAINS.length]; }
-    domainBtn.addEventListener('click', function () { domain = nextDomain(); make(); });
     input.addEventListener('focus', function () { input.select(); });
     copyBtn.addEventListener('click', function () {
       var done = function () { copyBtn.textContent = 'Copied!'; };
