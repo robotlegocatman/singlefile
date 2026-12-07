@@ -194,10 +194,23 @@ export function chat(request, env) {
     return skipBody(request).then(() => fail('Banners can be at most ' + mb(MAX_BANNER) + '.', 413));
   }
   if (path.startsWith('_')) return fail('Not found', 404); // the Worker's own calls to the Durable Object
-  return room(env).fetch(request);
+  return room(env).fetch(withVisitorIp(request, env));
 }
 
 const room = env => env.CHAT.get(env.CHAT.idFromName('lumen'));
+
+// The visitor's address for per-address limits (sign-ups, logins), as x-lumen-ip. A mirror (mirror/deno) answers
+// from its own address, so it passes the visitor's on, signed with the MIRROR_KEY secret; anyone else's claim is dropped.
+const IP_RE = /^[0-9a-fA-F.:]{2,45}$/;
+function withVisitorIp(request, env) {
+  const headers = new Headers(request.headers);
+  const claimed = headers.get('x-lumen-client-ip') || '';
+  const trusted = !!env.MIRROR_KEY && headers.get('x-lumen-mirror-key') === env.MIRROR_KEY && IP_RE.test(claimed);
+  headers.delete('x-lumen-mirror-key');
+  headers.delete('x-lumen-client-ip');
+  headers.set('x-lumen-ip', trusted ? claimed : (headers.get('cf-connecting-ip') || ''));
+  return new Request(request, { headers });
+}
 
 // Read and throw away a request body that will not be used. Answering before the body is read
 // can break the connection, so the person gets a network error instead of the reason.
@@ -387,7 +400,7 @@ export class LumenChat extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     const route = url.pathname.replace(/^\/~chat\//, '');
-    const ip = request.headers.get('cf-connecting-ip') || '';
+    const ip = request.headers.get('x-lumen-ip') || request.headers.get('cf-connecting-ip') || '';
     const POST = request.method === 'POST', GET = request.method === 'GET';
     try {
       if (route === 'ws') return this.join(request, url);
