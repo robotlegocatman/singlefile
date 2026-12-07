@@ -45,10 +45,13 @@
  *   GET  /~chat/wallet                           -> {wallet}: lux, lastDailyClaim, owned, equipped, redeemed
  *   POST /~chat/wallet/daily                     +DAILY_LUX once every 24 hours
  *   POST /~chat/wallet/redeem {code}             promo codes (promo_codes table), once per account
- *   GET  /~chat/promo/list                       owner only -> {codes:[{code, lux, items, msg, max_uses, uses, expires, created}]}
- *   POST /~chat/promo/add {code, lux, items?, uses?, expires?, msg?}   owner only; live at once (uses 0 = unlimited,
- *                                                expires = ms timestamp or 0). Adding an existing code replaces it.
- *   POST /~chat/promo/remove {code}              owner only; people who redeemed it keep what they got
+ *   Promo codes are managed on the page /LumenProxy/codes/ (Lumen repo), by the owner and the Admin role only:
+ *   GET  /~chat/promo/list                       -> {codes:[{code, lux, items, msg, max_uses, uses, starts, expires, created}],
+ *                                                items:[{id, category}]} (items a code can give)
+ *   POST /~chat/promo/add {code, lux, items?, uses?, starts?, expires?, msg?}   live at once (uses 0 = unlimited,
+ *                                                starts/expires = ms timestamps or 0 for right away/never). Adding an
+ *                                                existing code replaces it (its use count is kept).
+ *   POST /~chat/promo/remove {code}              people who redeemed it keep what they got
  *   POST /~chat/shop/buy   {item}                pays from the balance, then equips it
  *   POST /~chat/shop/equip {category, item}      item null takes it off; {clear: true} takes everything off
  * Files (stored in the R2 bucket FILES)
@@ -162,7 +165,7 @@ const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 const FILE_KEY = /^(f|pfp|banner)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
 const mb = n => Math.round(n / 1048576) + ' MB';
 const cleanName = name => String(name || 'file').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+/, '').slice(-80) || 'file';
-// The first promo codes. They were copied into the promo_codes table once; add and retire codes with /code in chat now.
+// The first promo codes. They were copied into the promo_codes table once; codes are managed on /LumenProxy/codes/ now.
 const PROMO_CODES = {
   LIMITED500: { lux: 500, items: ['tag_mythic', 'acc_exclusive_antlers', 'fx_exclusive_prism', 'col_exclusive_prism'],
     msg: 'LIMITED CODE REDEEMED: +500 Lux & ALL Exclusive Cosmetics (Mythic Tag, Antlers, Prism Halo & Gradient Color) unlocked!' },
@@ -339,6 +342,7 @@ export class LumenChat extends DurableObject {
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER' });
     this.addColumns('channels', { attachments: 'INTEGER NOT NULL DEFAULT 1' });
+    this.addColumns('promo_codes', { starts: 'INTEGER NOT NULL DEFAULT 0' });
     this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_party ON messages (party_id)');
     // One time: clear the accounts and messages made while testing the server, before Lumen used it.
     if (this.once('cleared-tests')) this.sql.exec('DELETE FROM messages; DELETE FROM sessions; DELETE FROM users');
@@ -455,10 +459,10 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'wallet/daily') return this.daily(user);
       if (POST && route === 'wallet/redeem') return this.redeem(user, await this.body(request));
       if (route.startsWith('promo/')) {
-        if (user.role !== 'owner') return fail('Only the owner can manage promo codes.', 403);
-        if (GET && route === 'promo/list') return json({ codes: this.promoList() });
-        if (POST && route === 'promo/add') return this.promoAdd(await this.body(request));
-        if (POST && route === 'promo/remove') return this.promoRemove(await this.body(request));
+        if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can manage promo codes.', 403);
+        if (GET && route === 'promo/list') return json({ codes: this.promoList(), items: Object.entries(CATALOG).map(([id, c]) => ({ id, category: c[0] })) });
+        if (POST && route === 'promo/add') return this.promoAdd(user, await this.body(request));
+        if (POST && route === 'promo/remove') return this.promoRemove(user, await this.body(request));
         return fail('Not found', 404);
       }
       if (POST && route === 'shop/buy') return this.buy(user, await this.body(request));
@@ -1271,7 +1275,7 @@ export class LumenChat extends DurableObject {
     const code = String(body.code || '').trim().toUpperCase();
     if (this.limited('redeem:' + user.id, 10, 600e3)) return fail('Too many tries. Wait a few minutes.', 429);
     const row = this.sql.exec('SELECT * FROM promo_codes WHERE code = ?', code).toArray()[0];
-    if (!row || (row.expires && row.expires < Date.now()) || (row.max_uses && row.uses >= row.max_uses)) return fail('Invalid or expired promo code.', 404);
+    if (!row || (row.starts && row.starts > Date.now()) || (row.expires && row.expires < Date.now()) || (row.max_uses && row.uses >= row.max_uses)) return fail('Invalid or expired promo code.', 404);
     const reward = { lux: row.lux, items: JSON.parse(row.items).filter(i => CATALOG[i]), msg: row.msg || this.promoMessage(code, row.lux, JSON.parse(row.items)) };
     if (this.sql.exec('SELECT 1 FROM redeemed WHERE user_id = ? AND code = ?', user.id, code).toArray().length) {
       return json({ error: 'You already redeemed this code!', wallet: this.wallet(user.id) }, 409);
@@ -1294,7 +1298,7 @@ export class LumenChat extends DurableObject {
     return this.sql.exec('SELECT * FROM promo_codes ORDER BY created DESC').toArray().map(r => ({ ...r, items: JSON.parse(r.items) }));
   }
 
-  promoAdd(body) {
+  promoAdd(actor, body) {
     const code = String(body.code || '').trim().toUpperCase();
     if (!/^[A-Z0-9_-]{2,32}$/.test(code)) return fail('A code is 2–32 letters, numbers, _ or -.');
     const lux = Number(body.lux ?? 0);
@@ -1308,18 +1312,24 @@ export class LumenChat extends DurableObject {
     if (!Number.isInteger(uses) || uses < 0 || uses > 1e6) return fail('Uses must be a whole number (0 = unlimited).');
     const expires = Number(body.expires ?? 0);
     if (!Number.isFinite(expires) || expires < 0 || (expires && expires < Date.now())) return fail('That expiry is in the past.');
+    const starts = Number(body.starts ?? 0);
+    if (!Number.isFinite(starts) || starts < 0) return fail('That start time isn’t a date.');
+    if (starts && expires && starts >= expires) return fail('The code has to start before it expires.');
     const msg = body.msg == null ? null : String(body.msg).trim().slice(0, 200) || null;
     const old = this.sql.exec('SELECT uses FROM promo_codes WHERE code = ?', code).toArray()[0];
-    this.sql.exec('INSERT OR REPLACE INTO promo_codes (code, lux, items, msg, max_uses, uses, expires, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      code, lux, JSON.stringify([...new Set(items)]), msg, uses, old ? old.uses : 0, Math.round(expires), Date.now());
-    return json({ message: (old ? 'Updated ' : 'Added ') + code + ': ' + this.promoMessage(code, lux, items).replace(/^Redeemed [^:]+: /, '').replace(/( unlocked)?!$/, '')
-      + (uses ? ' · ' + uses + ' uses' : ' · unlimited uses') + (expires ? ' · until ' + when(expires) : '') + '. It works now.', codes: this.promoList() });
+    this.sql.exec('INSERT OR REPLACE INTO promo_codes (code, lux, items, msg, max_uses, uses, starts, expires, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      code, lux, JSON.stringify([...new Set(items)]), msg, uses, old ? old.uses : 0, Math.round(starts), Math.round(expires), Date.now());
+    const summary = this.promoMessage(code, lux, items).replace(/^Redeemed [^:]+: /, '').replace(/( unlocked)?!$/, '')
+      + (uses ? ' · ' + uses + ' uses' : ' · unlimited uses') + (starts > Date.now() ? ' · from ' + when(starts) : '') + (expires ? ' · until ' + when(expires) : '');
+    this.log(actor, old ? 'edit code' : 'add code', code, summary);
+    return json({ message: (old ? 'Updated ' : 'Added ') + code + ': ' + summary + (starts > Date.now() ? '. It starts working then.' : '. It works now.'), codes: this.promoList() });
   }
 
-  promoRemove(body) {
+  promoRemove(actor, body) {
     const code = String(body.code || '').trim().toUpperCase();
     if (!this.sql.exec('SELECT 1 FROM promo_codes WHERE code = ?', code).toArray().length) return fail('There’s no code ' + code + '.', 404);
     this.sql.exec('DELETE FROM promo_codes WHERE code = ?', code);
+    this.log(actor, 'remove code', code, '');
     return json({ message: 'Removed ' + code + '. It stops working now.', codes: this.promoList() });
   }
 
