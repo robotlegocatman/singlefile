@@ -53,6 +53,10 @@
  *                                                {channel, content, attachments: [key, ...]} within a day
  *   POST /~chat/avatar                           body: a picture up to MAX_AVATAR -> {avatar: key}; your profile picture
  *   POST /~chat/avatar/clear                     back to the letter
+ *   POST /~chat/messages {..., reply_to: id}     a reply; the message shows a preview of the one it answers
+ *   POST /~chat/messages/edit {id, content}      change the text of your own message -> {event:"UPDATE"} for everyone
+ *   Live: {event:"LOOK", user: {id, avatar, cosmetics, role}} when someone changes their picture or cosmetics;
+ *   every message shows its sender's current picture and cosmetics.
  *   POST /~chat/banner                           body: a picture up to MAX_BANNER -> {banner: key}; the picture across the top of your profile
  *   POST /~chat/banner/clear                     back to the plain color
  *   POST /~chat/profile/edit {bio, bannerColor}  bio up to MAX_BIO characters; bannerColor "#rrggbb" or null
@@ -290,7 +294,7 @@ export class LumenChat extends DurableObject {
       avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''"
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
-      attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT' });
+      attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER' });
     this.addColumns('channels', { attachments: 'INTEGER NOT NULL DEFAULT 1' });
     this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_party ON messages (party_id)');
     // One time: clear the accounts and messages made while testing the server, before Lumen used it.
@@ -367,6 +371,7 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'server') return json(this.serverInfo(user));
       if (GET && route === 'messages') return this.history(user, url);
       if (POST && route === 'messages') return this.post(user, await this.body(request));
+      if (POST && route === 'messages/edit') return this.editMessage(user, await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
       if (POST && route === 'ticket') return this.ticket(user, await this.body(request));
       if (POST && route === '_upload') return this.uploadCheck(user, url);
@@ -707,6 +712,7 @@ export class LumenChat extends DurableObject {
     await this.env.FILES.put(key, data, { httpMetadata: { contentType: type } });
     this.sql.exec(`UPDATE users SET ${pic.column} = ? WHERE id = ?`, key, user.id);
     if (user[pic.column]) this.dropFiles([user[pic.column]]);
+    if (pic.column === 'avatar') this.announceLook(user.id);
     return json({ [pic.column]: key });
   }
 
@@ -740,6 +746,7 @@ export class LumenChat extends DurableObject {
   clearAvatar(user) {
     this.sql.exec('UPDATE users SET avatar = NULL WHERE id = ?', user.id);
     if (user.avatar) this.dropFiles([user.avatar]);
+    this.announceLook(user.id);
     return json({ avatar: null });
   }
 
@@ -800,10 +807,43 @@ export class LumenChat extends DurableObject {
     if (!room) return fail('You can’t open that channel.', 403);
     const limit = Math.max(1, Math.min(200, parseInt(url.searchParams.get('limit'), 10) || 100));
     const rows = this.sql.exec(
-      'SELECT * FROM (SELECT m.*, u.avatar AS avatar FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC',
+      `SELECT * FROM (SELECT ${MESSAGE_COLS} ${MESSAGE_FROM} WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC`,
       room.id, limit
     ).toArray();
     return json({ messages: rows.map(row) });
+  }
+
+  // One message as everyone sees it: the sender's current picture and cosmetics, and a preview of what it replies to.
+  messageRow(id) {
+    const r = this.sql.exec(`SELECT ${MESSAGE_COLS} ${MESSAGE_FROM} WHERE m.id = ?`, id).toArray()[0];
+    return r ? row(r) : null;
+  }
+
+  editMessage(user, body) {
+    const msg = this.sql.exec('SELECT id, channel, user_id, type, attachments FROM messages WHERE id = ?', Number(body.id) || 0).toArray()[0];
+    if (!msg) return fail('That message is gone.', 404);
+    if (msg.user_id !== user.id) return fail('You can only edit your own messages.', 403);
+    if (msg.type !== 'text' || msg.channel === FRIEND_BUS) return fail('That message can’t be edited.');
+    if (user.timeout_until > Date.now()) return fail('You’re timed out until ' + when(user.timeout_until) + '.', 403);
+    const content = String(body.content || '').trim();
+    let files = [];
+    try { files = JSON.parse(msg.attachments || '[]'); } catch (e) {}
+    if (!content && !files.length) return fail('A message needs some text. Delete it instead.');
+    if (content.length > MAX_TEXT) return fail('Messages can be at most ' + MAX_TEXT + ' characters.');
+    if (user.role !== 'owner' && this.limited('edit:' + user.id, 10, 10e3)) return fail('You’re editing too fast. Slow down a little.', 429);
+    this.sql.exec('UPDATE messages SET content = ?, edited = ? WHERE id = ?', content, Date.now(), msg.id);
+    const message = this.messageRow(msg.id);
+    this.broadcast(msg.channel, { event: 'UPDATE', new: message });
+    return json({ message });
+  }
+
+  // Someone changed their picture or cosmetics: open pages redraw that person's messages.
+  announceLook(userId) {
+    const u = this.sql.exec('SELECT id, avatar, equipped, role FROM users WHERE id = ?', userId).toArray()[0];
+    if (!u) return;
+    let cosmetics = {};
+    try { cosmetics = JSON.parse(u.equipped || '{}'); } catch (e) {}
+    this.broadcastAll({ event: 'LOOK', user: { id: u.id, avatar: u.avatar || null, cosmetics, role: u.role } });
   }
 
   post(user, body) {
@@ -834,10 +874,16 @@ export class LumenChat extends DurableObject {
     }
     if (user.role !== 'owner' && this.limited('msg:' + user.id, 8, 10e3)) return fail('You’re sending messages too fast. Slow down a little.', 429);
 
+    let replyTo = null;
+    if (body.reply_to != null && type === 'text' && room.id !== FRIEND_BUS) {
+      const target = this.sql.exec('SELECT id FROM messages WHERE id = ? AND channel = ?', Number(body.reply_to) || 0, room.id).toArray()[0];
+      if (!target) return fail('The message you’re replying to is gone.', 404);
+      replyTo = target.id;
+    }
     const partyId = type === 'party' ? 'party_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16) : null;
     const saved = this.sql.exec(
-      'INSERT INTO messages (channel, user_id, username, content, type, created, role, cosmetics, attachments, party_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
-      room.id, user.id, user.name, content, type, Date.now(), user.role, user.equipped || '{}', JSON.stringify(files), partyId
+      'INSERT INTO messages (channel, user_id, username, content, type, created, role, cosmetics, attachments, party_id, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
+      room.id, user.id, user.name, content, type, Date.now(), user.role, user.equipped || '{}', JSON.stringify(files), partyId, replyTo
     ).toArray()[0];
     for (const f of files) this.sql.exec('UPDATE uploads SET message_id = ? WHERE key = ?', saved.id, f.key);
     // Keep each room to its latest KEEP_PER_ROOM messages (and their files).
@@ -846,7 +892,7 @@ export class LumenChat extends DurableObject {
       this.dropMessageFiles(cut, room.id, room.id, KEEP_PER_ROOM);
       this.sql.exec('DELETE FROM messages WHERE ' + cut, room.id, room.id, KEEP_PER_ROOM);
     }
-    const message = row({ ...saved, avatar: user.avatar });
+    const message = this.messageRow(saved.id) || row({ ...saved, avatar: user.avatar });
     this.broadcast(room.id, { event: 'INSERT', new: message });
     return json({ message });
   }
@@ -1042,6 +1088,7 @@ export class LumenChat extends DurableObject {
     let eq = {};
     try { eq = JSON.parse(this.sql.exec('SELECT equipped FROM users WHERE id = ?', userId).toArray()[0].equipped || '{}'); } catch (e) {}
     change(eq);
+    this.ctx.waitUntil(Promise.resolve().then(() => this.announceLook(userId)));
     const clean = Object.fromEntries(SLOTS.filter(s => eq[s]).map(s => [s, eq[s]]));
     this.sql.exec('UPDATE users SET equipped = ? WHERE id = ?', JSON.stringify(clean), userId);
   }
@@ -1145,7 +1192,7 @@ export class LumenChat extends DurableObject {
 
   endCall(call) {
     const r = this.sql.exec("UPDATE messages SET type = 'party_ended' WHERE party_id = ? AND type = 'party' RETURNING *", call).toArray()[0];
-    if (r) this.broadcast(r.channel, { event: 'UPDATE', new: row(r) });
+    if (r) this.broadcast(r.channel, { event: 'UPDATE', new: this.messageRow(r.id) || row(r) });
     for (const w of this.ctx.getWebSockets('call:' + call)) {
       const a = att(w);
       if (a.left) continue;
@@ -1155,16 +1202,32 @@ export class LumenChat extends DurableObject {
   }
 }
 
-// A message as Lumen's chat code expects it (Supabase's chat_messages columns), plus the sender's role and the
-// cosmetics they had on when they sent it.
+// Messages joined with their sender (current picture, cosmetics and role) and the message they reply to.
+const MESSAGE_COLS = `m.*, u.avatar AS avatar, u.equipped AS live_cosmetics, u.role AS live_role,
+  rp.id AS reply_id, rp.user_id AS reply_user_id, rp.username AS reply_username, rp.content AS reply_content,
+  rp.type AS reply_type, rp.attachments AS reply_attachments, ru.avatar AS reply_avatar`;
+const MESSAGE_FROM = `FROM messages m LEFT JOIN users u ON u.id = m.user_id
+  LEFT JOIN messages rp ON rp.id = m.reply_to LEFT JOIN users ru ON ru.id = rp.user_id`;
+
+// A message as Lumen's chat code expects it (Supabase's chat_messages columns), plus the sender's role, picture and
+// cosmetics (as they are now, or as they were when it was sent if the account is gone), edits and replies.
 function row(r) {
   let cosmetics = {}, attachments = [];
-  try { cosmetics = JSON.parse(r.cosmetics || '{}'); } catch (e) {}
+  try { cosmetics = JSON.parse((r.live_cosmetics != null ? r.live_cosmetics : r.cosmetics) || '{}'); } catch (e) {}
   try { attachments = JSON.parse(r.attachments || '[]'); } catch (e) {}
+  let reply = null;
+  if (r.reply_to) {
+    if (r.reply_id) {
+      let replyFiles = 0;
+      try { replyFiles = JSON.parse(r.reply_attachments || '[]').length; } catch (e) {}
+      reply = { id: r.reply_id, user_id: r.reply_user_id, username: r.reply_username, avatar: r.reply_avatar || null,
+        content: String(r.reply_content || '').slice(0, 160), type: r.reply_type, files: replyFiles };
+    } else reply = { id: r.reply_to, missing: true };
+  }
   return {
     id: r.id, channel: r.channel, user_id: r.user_id, username: r.username, content: r.content,
-    type: r.type, party_id: r.party_id || null, created_at: new Date(r.created).toISOString(), role: r.role || 'member', cosmetics,
-    attachments, avatar: r.avatar || null
+    type: r.type, party_id: r.party_id || null, created_at: new Date(r.created).toISOString(), role: r.live_role || r.role || 'member', cosmetics,
+    attachments, avatar: r.avatar || null, edited_at: r.edited ? new Date(r.edited).toISOString() : null, reply
   };
 }
 
