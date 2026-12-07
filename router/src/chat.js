@@ -12,8 +12,8 @@
  *   their own rank, or grant a permission they don't have.
  * Channels
  *   Each has a name, topic, position, slowmode (seconds between messages per person), and the lowest role that
- *   can see it and the lowest role that can post in it (that role and every role above it). The owner and roles with bypass_slowmode ignore slowmode. DMs (dm_<id>_<id>) and
- *   the friend-request bus (__lumen_friend_events__) aren't channels and have no slowmode.
+ *   can see it and the lowest role that can post in it (that role and every role above it). The owner and roles with bypass_slowmode ignore slowmode. DMs (dm_<id>_<id>) aren't channels
+ *   and have no slowmode; a DM only opens while the two people are friends.
  *
  * Accounts                                       (signed-in calls send Authorization: Bearer <token>)
  *   POST /~chat/signup   {username, password}  -> {token, user}
@@ -44,7 +44,11 @@
  * Lux and the shop
  *   GET  /~chat/wallet                           -> {wallet}: lux, lastDailyClaim, owned, equipped, redeemed
  *   POST /~chat/wallet/daily                     +DAILY_LUX once every 24 hours
- *   POST /~chat/wallet/redeem {code}             promo codes (PROMO_CODES below), once per account
+ *   POST /~chat/wallet/redeem {code}             promo codes (promo_codes table), once per account
+ *   GET  /~chat/promo/list                       owner only -> {codes:[{code, lux, items, msg, max_uses, uses, expires, created}]}
+ *   POST /~chat/promo/add {code, lux, items?, uses?, expires?, msg?}   owner only; live at once (uses 0 = unlimited,
+ *                                                expires = ms timestamp or 0). Adding an existing code replaces it.
+ *   POST /~chat/promo/remove {code}              owner only; people who redeemed it keep what they got
  *   POST /~chat/shop/buy   {item}                pays from the balance, then equips it
  *   POST /~chat/shop/equip {category, item}      item null takes it off; {clear: true} takes everything off
  * Files (stored in the R2 bucket FILES)
@@ -146,9 +150,9 @@ const MAX_FILE = 25 * 1024 * 1024;
 const MAX_AVATAR = 1024 * 1024;
 const MAX_BANNER = 3 * 1024 * 1024;
 const MAX_BIO = 190;
-const MAX_REACTIONS = 20;
+const MAX_REACTIONS = 20;  // different emoji on one message
 const MAX_FRIENDS = 500;
-const MAX_PENDING = 50;    // requests you've sent that are still waiting  // different emoji on one message
+const MAX_PENDING = 50;    // requests you've sent that are still waiting
 // One emoji (with skin tones, flags, keycaps and joined sequences), and nothing else.
 const EMOJI = /^(?=.*(\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3))[\p{Extended_Pictographic}\p{Emoji_Component}\u200D\uFE0F\u20E3]{1,16}$/u;
 const MAX_ATTACH = 4;
@@ -157,7 +161,7 @@ const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 const FILE_KEY = /^(f|pfp|banner)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
 const mb = n => Math.round(n / 1048576) + ' MB';
 const cleanName = name => String(name || 'file').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+/, '').slice(-80) || 'file';
-// Promo codes: Lux plus items, once per account. Edit here to add or retire codes.
+// The first promo codes. They were copied into the promo_codes table once; add and retire codes with /code in chat now.
 const PROMO_CODES = {
   LIMITED500: { lux: 500, items: ['tag_mythic', 'acc_exclusive_antlers', 'fx_exclusive_prism', 'col_exclusive_prism'],
     msg: 'LIMITED CODE REDEEMED: +500 Lux & ALL Exclusive Cosmetics (Mythic Tag, Antlers, Prism Halo & Gradient Color) unlocked!' },
@@ -292,6 +296,9 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS owned (user_id TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (user_id, item));
       CREATE TABLE IF NOT EXISTS redeemed (user_id TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (user_id, code));
+      CREATE TABLE IF NOT EXISTS promo_codes (code TEXT PRIMARY KEY, lux INTEGER NOT NULL, items TEXT NOT NULL DEFAULT '[]',
+        msg TEXT, max_uses INTEGER NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS mod_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL,
         action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT);
       CREATE TABLE IF NOT EXISTS roles (id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, rank INTEGER NOT NULL,
@@ -337,6 +344,13 @@ export class LumenChat extends DurableObject {
     }
     // One time: friends move from the old shared "friend bus" channel (which anyone could read) into their own tables.
     if (this.once('friends-from-bus')) this.moveFriendBus();
+    if (this.once('promo-codes-to-db')) {
+      for (const [code, p] of Object.entries(PROMO_CODES)) {
+        const uses = this.sql.exec('SELECT COUNT(*) AS n FROM redeemed WHERE code = ?', code).toArray()[0].n;
+        this.sql.exec('INSERT OR IGNORE INTO promo_codes (code, lux, items, msg, uses, created) VALUES (?, ?, ?, ?, ?, ?)',
+          code, p.lux, JSON.stringify(p.items), p.msg, uses, Date.now());
+      }
+    }
     // One time: 21,000 Lux for robotlegocatman, asked for on 2026-12-06.
     if (this.sql.exec('SELECT 1 FROM users WHERE id = ?', OWNER_IDS[0]).toArray().length && this.once('gift-21k-lux-robotlegocatman')) {
       this.sql.exec('UPDATE users SET lux = lux + 21000 WHERE id = ?', OWNER_IDS[0]);
@@ -425,6 +439,13 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'wallet') return json({ wallet: this.wallet(user.id) });
       if (POST && route === 'wallet/daily') return this.daily(user);
       if (POST && route === 'wallet/redeem') return this.redeem(user, await this.body(request));
+      if (route.startsWith('promo/')) {
+        if (user.role !== 'owner') return fail('Only the owner can manage promo codes.', 403);
+        if (GET && route === 'promo/list') return json({ codes: this.promoList() });
+        if (POST && route === 'promo/add') return this.promoAdd(await this.body(request));
+        if (POST && route === 'promo/remove') return this.promoRemove(await this.body(request));
+        return fail('Not found', 404);
+      }
       if (POST && route === 'shop/buy') return this.buy(user, await this.body(request));
       if (POST && route === 'shop/equip') return this.equip(user, await this.body(request));
       return fail('Not found', 404);
@@ -645,11 +666,19 @@ export class LumenChat extends DurableObject {
     channelId = String(channelId || '');
     if (channelId === FRIEND_BUS) return null; // closed: friends have their own routes now
     const dm = DM_RE.exec(channelId);
-    if (dm) return (dm[1] === user.id || dm[2] === user.id) ? { id: channelId, special: true, attachments: true } : null;
+    // A DM only opens while the two people are friends (history comes back if they become friends again).
+    if (dm) return (dm[1] === user.id || dm[2] === user.id) && dm[1] !== dm[2] && this.areFriends(dm[1], dm[2]) ? { id: channelId, special: true, attachments: true } : null;
     const row = this.sql.exec('SELECT * FROM channels WHERE id = ?', channelId).toArray()[0];
     const c = row && this.channel(row);
     if (!c || c.viewRank > user.rank) return null;
     return c;
+  }
+
+  // Why room() said no: for your own DM with someone who isn't your friend, say so.
+  roomFail(user, channelId, text) {
+    const dm = DM_RE.exec(String(channelId || ''));
+    if (dm && (dm[1] === user.id || dm[2] === user.id)) return fail('You can only message people on your friends list.', 403);
+    return fail(text, 403);
   }
 
   // Accounts -----------------------------------------------------------------------------------------------
@@ -788,7 +817,7 @@ export class LumenChat extends DurableObject {
   // Before the Worker stores an upload: may this person send a file here? Returns the key to store it under.
   uploadCheck(user, url) {
     const room = this.room(user, url.searchParams.get('channel'));
-    if (!room || room.id === FRIEND_BUS) return fail('You can’t send files there.', 403);
+    if (!room) return this.roomFail(user, url.searchParams.get('channel'), 'You can’t send files there.');
     if (!room.special && room.postRank > user.rank) return fail('Only some roles can post in #' + room.name + '.', 403);
     if (!room.attachments) return fail('Files aren’t allowed in #' + room.name + '.', 403);
     if (user.timeout_until > Date.now()) return fail('You’re timed out until ' + when(user.timeout_until) + '.', 403);
@@ -839,7 +868,7 @@ export class LumenChat extends DurableObject {
 
   history(user, url) {
     const room = this.room(user, url.searchParams.get('channel'));
-    if (!room) return fail('You can’t open that channel.', 403);
+    if (!room) return this.roomFail(user, url.searchParams.get('channel'), 'You can’t open that channel.');
     const limit = Math.max(1, Math.min(200, parseInt(url.searchParams.get('limit'), 10) || 100));
     const rows = this.sql.exec(
       `SELECT * FROM (SELECT ${MESSAGE_COLS} ${MESSAGE_FROM} WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC`,
@@ -985,7 +1014,7 @@ export class LumenChat extends DurableObject {
     const msg = this.sql.exec('SELECT id, channel, type FROM messages WHERE id = ?', Number(body.id) || 0).toArray()[0];
     if (!msg) return fail('That message is gone.', 404);
     const room = this.room(user, msg.channel);
-    if (!room || room.id === FRIEND_BUS) return fail('You can’t react there.', 403);
+    if (!room) return this.roomFail(user, msg.channel, 'You can’t react there.');
     if (user.timeout_until > Date.now()) return fail('You’re timed out until ' + when(user.timeout_until) + '.', 403);
     const emoji = String(body.emoji || '').trim();
     if (!EMOJI.test(emoji)) return fail('That isn’t an emoji.');
@@ -1037,7 +1066,7 @@ export class LumenChat extends DurableObject {
 
   post(user, body) {
     const room = this.room(user, body.channel);
-    if (!room) return fail('You can’t post in that channel.', 403);
+    if (!room) return this.roomFail(user, body.channel, 'You can’t post in that channel.');
     const type = body.type === 'party' ? 'party' : 'text';
     if (body.type && body.type !== 'text' && body.type !== 'party') return fail('Unknown message type.');
     if (type === 'party' && room.id === FRIEND_BUS) return fail('You can’t start a call there.');
@@ -1226,17 +1255,57 @@ export class LumenChat extends DurableObject {
   redeem(user, body) {
     const code = String(body.code || '').trim().toUpperCase();
     if (this.limited('redeem:' + user.id, 10, 600e3)) return fail('Too many tries. Wait a few minutes.', 429);
-    const reward = PROMO_CODES[code];
-    if (!reward) return fail('Invalid or expired promo code.', 404);
+    const row = this.sql.exec('SELECT * FROM promo_codes WHERE code = ?', code).toArray()[0];
+    if (!row || (row.expires && row.expires < Date.now()) || (row.max_uses && row.uses >= row.max_uses)) return fail('Invalid or expired promo code.', 404);
+    const reward = { lux: row.lux, items: JSON.parse(row.items).filter(i => CATALOG[i]), msg: row.msg || this.promoMessage(code, row.lux, JSON.parse(row.items)) };
     if (this.sql.exec('SELECT 1 FROM redeemed WHERE user_id = ? AND code = ?', user.id, code).toArray().length) {
       return json({ error: 'You already redeemed this code!', wallet: this.wallet(user.id) }, 409);
     }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec('INSERT INTO redeemed (user_id, code) VALUES (?, ?)', user.id, code);
+      this.sql.exec('UPDATE promo_codes SET uses = uses + 1 WHERE code = ?', code);
       this.sql.exec('UPDATE users SET lux = lux + ? WHERE id = ?', reward.lux, user.id);
       for (const item of reward.items) this.sql.exec('INSERT OR IGNORE INTO owned (user_id, item) VALUES (?, ?)', user.id, item);
     });
     return json({ message: reward.msg, wallet: this.wallet(user.id) });
+  }
+
+  promoMessage(code, lux, items) {
+    const n = items.length;
+    return 'Redeemed ' + code + ': +' + lux + ' Lux' + (n ? ' & ' + n + (n === 1 ? ' item' : ' items') + ' unlocked' : '') + '!';
+  }
+
+  promoList() {
+    return this.sql.exec('SELECT * FROM promo_codes ORDER BY created DESC').toArray().map(r => ({ ...r, items: JSON.parse(r.items) }));
+  }
+
+  promoAdd(body) {
+    const code = String(body.code || '').trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{2,32}$/.test(code)) return fail('A code is 2–32 letters, numbers, _ or -.');
+    const lux = Number(body.lux ?? 0);
+    if (!Number.isInteger(lux) || lux < 0 || lux > 100000) return fail('Lux must be a whole number from 0 to 100000.');
+    const items = Array.isArray(body.items) ? body.items.map(String) : [];
+    const bad = items.filter(i => !CATALOG[i]);
+    if (bad.length) return fail('No such item: ' + bad.join(', ') + '. Items: ' + Object.keys(CATALOG).join(', '));
+    if (items.length > 30) return fail('At most 30 items.');
+    if (!lux && !items.length) return fail('Give it some Lux or items.');
+    const uses = Number(body.uses ?? 0);
+    if (!Number.isInteger(uses) || uses < 0 || uses > 1e6) return fail('Uses must be a whole number (0 = unlimited).');
+    const expires = Number(body.expires ?? 0);
+    if (!Number.isFinite(expires) || expires < 0 || (expires && expires < Date.now())) return fail('That expiry is in the past.');
+    const msg = body.msg == null ? null : String(body.msg).trim().slice(0, 200) || null;
+    const old = this.sql.exec('SELECT uses FROM promo_codes WHERE code = ?', code).toArray()[0];
+    this.sql.exec('INSERT OR REPLACE INTO promo_codes (code, lux, items, msg, max_uses, uses, expires, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      code, lux, JSON.stringify([...new Set(items)]), msg, uses, old ? old.uses : 0, Math.round(expires), Date.now());
+    return json({ message: (old ? 'Updated ' : 'Added ') + code + ': ' + this.promoMessage(code, lux, items).replace(/^Redeemed [^:]+: /, '').replace(/( unlocked)?!$/, '')
+      + (uses ? ' · ' + uses + ' uses' : ' · unlimited uses') + (expires ? ' · until ' + when(expires) : '') + '. It works now.', codes: this.promoList() });
+  }
+
+  promoRemove(body) {
+    const code = String(body.code || '').trim().toUpperCase();
+    if (!this.sql.exec('SELECT 1 FROM promo_codes WHERE code = ?', code).toArray().length) return fail('There’s no code ' + code + '.', 404);
+    this.sql.exec('DELETE FROM promo_codes WHERE code = ?', code);
+    return json({ message: 'Removed ' + code + '. It stops working now.', codes: this.promoList() });
   }
 
   buy(user, body) {
@@ -1295,7 +1364,7 @@ export class LumenChat extends DurableObject {
         channel: party.channel, muted: !!body.muted, camOn: !!body.camOn };
     } else {
       const room = this.room(user, body.channel);
-      if (!room) return fail('You can’t open that channel.', 403);
+      if (!room) return this.roomFail(user, body.channel, 'You can’t open that channel.');
       entry = { user: user.id, channel: room.id };
     }
     const now = Date.now();
