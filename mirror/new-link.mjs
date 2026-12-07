@@ -26,8 +26,15 @@ async function token() {
   try { const t = fs.readFileSync(TOKEN_FILE, 'utf8').trim(); if (t) return t; } catch {}
   if (!process.stdin.isTTY) throw new Error('No Hugging Face token. Run this in a terminal once to enter it, or set HF_TOKEN.');
   console.log('Paste a Hugging Face access token with "write" permission (make one at https://huggingface.co/settings/tokens).');
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const t = (await rl.question('Token: ')).trim();
+  // Hidden as you paste it: only the prompt is shown.
+  let muted = false;
+  const output = new (await import('node:stream')).Writable({ write(chunk, enc, cb) { if (!muted) process.stdout.write(chunk, enc); cb(); } });
+  const rl = readline.createInterface({ input: process.stdin, output, terminal: true });
+  const asked = rl.question('Token (hidden): ');
+  muted = true;
+  const t = (await asked).trim();
+  muted = false;
+  process.stdout.write('\n');
   rl.close();
   if (!/^hf_[A-Za-z0-9]{20,}$/.test(t)) throw new Error('That doesn’t look like a Hugging Face token (they start with hf_).');
   fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
