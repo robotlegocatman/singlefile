@@ -12,6 +12,7 @@
 
 export const CLOUDFRONT_LINKS = [
   'dff6qg3zspaq1.cloudfront.net',   // lumen-link-1 (AWS account 231261799199, distribution EPEMFHRHPZYED)
+  'd2ok1qffa9dq4l.cloudfront.net',  // lumen-link-2 (origin lumen.unitreview.website, distribution E14LU41UYAOKEO)
 ];
 
 export const isCloudFrontLink = host => CLOUDFRONT_LINKS.includes(String(host || '').toLowerCase());
