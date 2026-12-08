@@ -2,6 +2,7 @@
  * spellingdrills.site, notecardhub.space and graphingnotes.online (wildcard
  * routes; existing moderncentral.net subdomains are excluded routes) and on trymy.poop.skin (custom domain).
  *
+ *   http://...   -> the same address on https:// (service workers, which Lumen needs, are off on http:// pages)
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
  *   /~build      -> the latest GitHub commit of Lumen (the landing card's corner)
  *   /~ip         -> the address this visitor is counted as, and where it came from (links.js)
@@ -36,6 +37,14 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     const read = request.method === 'GET' || request.method === 'HEAD';
+
+    // Plain http:// goes to https://. Browsers turn service workers off on http:// pages, so Lumen opened that way
+    // can't start Scramjet ("service workers turned off"). CloudFront's own requests (x-amz-cf-id) are left
+    // alone: their visitors are already on https at CloudFront.
+    if (url.protocol === 'http:' && !request.headers.has('x-amz-cf-id')) {
+      url.protocol = 'https:';
+      return new Response(null, { status: read ? 301 : 308, headers: { location: url.toString() } });
+    }
 
     if (path.startsWith('/~chat/')) return chat(request, env);
     if (path.startsWith('/~sync/')) return sync(request, env);
