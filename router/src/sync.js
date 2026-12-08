@@ -20,6 +20,8 @@
  * The data lives in the LumenChat class's "sync" object, apart from the chat's own.
  */
 
+import { isCloudFrontLink } from './links.js';
+
 export const SYNC_DOMAINS = ['poop.skin', 'moderncentral.net', 'unitreview.website', 'spellingdrills.site', 'notecardhub.space', 'graphingnotes.online'];
 const COOKIE = 'lsync';
 const KEY_RE = /^(lumen_|staticProxy_)[\w.\-]{1,80}$/;
@@ -49,7 +51,7 @@ const hopStop = o => {
 export function syncOriginAllowed(origin) {
   let u;
   try { u = new URL(origin); } catch (e) { return false; }
-  return (u.protocol === 'https:' && !!siteOf(u.hostname)) || isLocal(u.hostname);
+  return (u.protocol === 'https:' && (!!siteOf(u.hostname) || isCloudFrontLink(u.hostname))) || isLocal(u.hostname);
 }
 
 // Called by the router for every /~sync/ request.
@@ -111,7 +113,9 @@ export async function handleSync(obj, request, url) {
   let id = cookieValue(request.headers.get('cookie'), COOKIE);
   if (!/^[\w-]{32,64}$/.test(id)) id = '';
   const sentCookie = !!id;
-  const site = siteOf(url.hostname);
+  // Through a CloudFront link the page is on dxxxx.cloudfront.net, not on the name this request arrived at, so the
+  // cookie is for that one name (no Domain: a browser would refuse ours there).
+  const site = request.headers.get('x-amz-cf-id') ? null : siteOf(url.hostname);
   const cookieAttrs = url.protocol === 'https:' ? `HttpOnly; Secure; SameSite=None${site ? '; Domain=' + site : ''}` : 'HttpOnly; SameSite=Lax';
 
   // Asked for a ticket by a page on another domain, with no cookie here: either this browser never used this
@@ -129,7 +133,7 @@ export async function handleSync(obj, request, url) {
     const p = url.searchParams;
     let back = null;
     try { back = new URL(p.get('r') || ''); } catch (e) {}
-    if (!back || back.pathname !== '/LumenProxy/' || !((back.protocol === 'https:' && siteOf(back.hostname)) || (back.protocol === 'http:' && isLocal(back.hostname)))) {
+    if (!back || back.pathname !== '/LumenProxy/' || !((back.protocol === 'https:' && (siteOf(back.hostname) || isCloudFrontLink(back.hostname))) || (back.protocol === 'http:' && isLocal(back.hostname)))) {
       return reply({ error: 'Bad return address.' }, 400);
     }
     back.hash = '';

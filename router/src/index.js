@@ -10,6 +10,9 @@
  *   /~chat/...   -> Lumen's chat server (accounts and live rooms), in this Worker: see chat.js
  *   /~sync/...   -> Lumen's settings sync (one sign-in and settings for every link), in this Worker: see sync.js
  *   anything else -> Lumen, forwarded unchanged to the plain-feather Worker (as before)
+ *
+ * CloudFront links (dxxxx.cloudfront.net) are Amazon CloudFront distributions that pass everything on to this router;
+ * see links.js for the list and how the visitor's address is read behind them.
  */
 
 import { chat, LumenChat } from './chat.js';

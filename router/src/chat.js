@@ -98,6 +98,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { handleSync } from './sync.js';
 import { insights } from './insights.js';
 import { analytics } from './analytics.js';
+import { cloudFrontVisitor } from './links.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
@@ -211,7 +212,7 @@ export function chat(request, env) {
   }
   if (path.startsWith('_')) return fail('Not found', 404); // the Worker's own calls to the Durable Object
   if (path === 'online') return env.CHAT.get(env.CHAT.idFromName('online')).fetch(request);
-  return room(env).fetch(withVisitorIp(request, env));
+  return withVisitorIp(request, env).then(r => room(env).fetch(r));
 }
 
 const room = env => env.CHAT.get(env.CHAT.idFromName('lumen'));
@@ -219,14 +220,15 @@ const ONLINE_MAX = 5000; // open home pages counted at once; more are turned awa
 
 // The visitor's address for per-address limits (sign-ups, logins), as x-lumen-ip. A mirror (mirror/deno) answers
 // from its own address, so it passes the visitor's on, signed with the MIRROR_KEY secret; anyone else's claim is dropped.
+// A CloudFront link's request comes from CloudFront, which says whose it is (links.js checks that it is CloudFront).
 const IP_RE = /^[0-9a-fA-F.:]{2,45}$/;
-function withVisitorIp(request, env) {
+async function withVisitorIp(request, env) {
   const headers = new Headers(request.headers);
   const claimed = headers.get('x-lumen-client-ip') || '';
   const trusted = !!env.MIRROR_KEY && headers.get('x-lumen-mirror-key') === env.MIRROR_KEY && IP_RE.test(claimed);
   headers.delete('x-lumen-mirror-key');
   headers.delete('x-lumen-client-ip');
-  headers.set('x-lumen-ip', trusted ? claimed : (headers.get('cf-connecting-ip') || ''));
+  headers.set('x-lumen-ip', trusted ? claimed : ((await cloudFrontVisitor(headers)) || headers.get('cf-connecting-ip') || ''));
   return new Request(request, { headers });
 }
 
