@@ -29,7 +29,7 @@ const LANDING = [
 ];
 const CACHE_SECONDS = 300;
 // Google AdSense: the publisher account allowed to sell ads on every domain this router serves (Lumen shows them).
-const ADS_TXT = 'google.com, pub-6891012004173380, DIRECT, f08c47fec0942fa0\n';
+const ADS_TXT = 'google.com, pub-4884200905765452, DIRECT, f08c47fec0942fa0\n';
 
 export default {
   async fetch(request, env) {
