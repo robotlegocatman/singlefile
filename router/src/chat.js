@@ -51,6 +51,8 @@
  *   Promo codes are managed on the page /LumenProxy/codes/ (Lumen repo), by the owner and the Admin role only:
  *   GET  /~chat/insights                         -> request counts for /LumenProxy/insights/ (owner and Admin role;
  *                                                see insights.js; needs the CF_ANALYTICS_TOKEN secret)
+ *   GET  /~chat/insights/ga                      -> Google Analytics visitors for the same page (owner and Admin role;
+ *                                                see analytics.js; needs the GA_PROPERTY_ID and GA_SERVICE_KEY secrets)
  *   GET  /~chat/promo/list                       -> {codes:[{code, lux, items, msg, max_uses, uses, starts, expires, created}],
  *                                                items:[{id, category}]} (items a code can give)
  *   POST /~chat/promo/add {code, lux, items?, uses?, starts?, expires?, msg?}   live at once (uses 0 = unlimited,
@@ -95,6 +97,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { handleSync } from './sync.js';
 import { insights } from './insights.js';
+import { analytics } from './analytics.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
@@ -471,6 +474,10 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'wallet') return json({ wallet: this.wallet(user.id) });
       if (POST && route === 'wallet/daily') return this.daily(user);
       if (POST && route === 'wallet/redeem') return this.redeem(user, await this.body(request));
+      if (GET && route === 'insights/ga') {
+        if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
+        return json(await analytics(this.env));
+      }
       if (GET && route === 'insights') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await insights(this.env));
