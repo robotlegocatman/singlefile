@@ -10,7 +10,9 @@
  * the request really comes from one of CloudFront's addresses (Amazon's published list, kept for a day).
  */
 
-export const CLOUDFRONT_LINKS = [];
+export const CLOUDFRONT_LINKS = [
+  'dff6qg3zspaq1.cloudfront.net',   // lumen-link-1 (AWS account 231261799199, distribution EPEMFHRHPZYED)
+];
 
 export const isCloudFrontLink = host => CLOUDFRONT_LINKS.includes(String(host || '').toLowerCase());
 
