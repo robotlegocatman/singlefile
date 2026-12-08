@@ -27,6 +27,9 @@
  *   GET  /~chat/messages?channel=<c>&limit=<n>  -> {messages}, oldest first
  *   POST /~chat/messages {channel, content}     -> {message}; also sent live to everyone in the room
  *   POST /~chat/delete-message {id}             your own message, or anyone's with manage_messages
+ *   GET  /~chat/online?id=<browser id>          WebSocket, no sign-in: {online: n}, the number of browsers with Lumen's
+ *                                                home page open right now, sent on connecting and whenever it changes.
+ *                                                Kept in its own "online" object, apart from the chat. 'ping' -> 'pong'.
  *   POST /~chat/ticket   {channel}              -> {ticket}: lets one WebSocket join the room within 30 s
  *   GET  /~chat/ws?ticket=<ticket>              WebSocket: {event:"INSERT", new} / {event:"DELETE", old:{id}} /
  *                                               {event:"SERVER"} (channels or roles changed) / {event:"SIGNED_OUT"}
@@ -204,10 +207,12 @@ export function chat(request, env) {
     return skipBody(request).then(() => fail('Banners can be at most ' + mb(MAX_BANNER) + '.', 413));
   }
   if (path.startsWith('_')) return fail('Not found', 404); // the Worker's own calls to the Durable Object
+  if (path === 'online') return env.CHAT.get(env.CHAT.idFromName('online')).fetch(request);
   return room(env).fetch(withVisitorIp(request, env));
 }
 
 const room = env => env.CHAT.get(env.CHAT.idFromName('lumen'));
+const ONLINE_MAX = 5000; // open home pages counted at once; more are turned away
 
 // The visitor's address for per-address limits (sign-ups, logins), as x-lumen-ip. A mirror (mirror/deno) answers
 // from its own address, so it passes the visitor's on, signed with the MIRROR_KEY secret; anyone else's claim is dropped.
@@ -412,6 +417,7 @@ export class LumenChat extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/~sync/')) return handleSync(this, request, url);
+    if (url.pathname === '/~chat/online') return this.online(request, url);
     const route = url.pathname.replace(/^\/~chat\//, '');
     const ip = request.headers.get('x-lumen-ip') || request.headers.get('cf-connecting-ip') || '';
     const POST = request.method === 'POST', GET = request.method === 'GET';
@@ -1450,6 +1456,26 @@ export class LumenChat extends DurableObject {
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
+  // "Users online" on Lumen's home page (in the "online" object only). Each open home page keeps one socket here;
+  // the count is of browsers (the page's random id), so several tabs count once. It sleeps between changes.
+  online(request, url) {
+    if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket') return fail('WebSocket only.', 426);
+    if (this.ctx.getWebSockets('online').length >= ONLINE_MAX) return fail('Busy.', 503);
+    const given = url.searchParams.get('id') || '';
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1], ['online']);
+    pair[1].serializeAttachment({ online: /^[\w-]{8,64}$/.test(given) ? given : randomToken() });
+    this.onlineChanged(null);
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  // Tell every open home page the count (leaving out `gone`, the socket that is closing).
+  onlineChanged(gone) {
+    const open = this.ctx.getWebSockets('online').filter(w => w !== gone && w.readyState === WebSocket.OPEN);
+    const live = JSON.stringify({ online: new Set(open.map(w => att(w).online)).size });
+    for (const w of open) { try { w.send(live); } catch (e) {} }
+  }
+
   joinCall(pair, t) {
     const tag = 'call:' + t.call;
     // The same person joining again (another tab): the old one drops out quietly.
@@ -1493,12 +1519,14 @@ export class LumenChat extends DurableObject {
 
   webSocketClose(ws, code) {
     const me = att(ws);
+    if (me.online) this.onlineChanged(ws);
     if (me.call) this.callLeft(ws, me);
     try { ws.close(code >= 3000 && code < 5000 ? code : 1000, 'bye'); } catch (e) {}
   }
 
   webSocketError(ws) {
     const me = att(ws);
+    if (me.online) this.onlineChanged(ws);
     if (me.call) this.callLeft(ws, me);
   }
 
