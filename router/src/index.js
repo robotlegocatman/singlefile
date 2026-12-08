@@ -5,6 +5,7 @@
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
  *   /~build      -> the latest GitHub commit of Lumen (the landing card's corner)
  *   /~ip         -> the address this visitor is counted as, and where it came from (links.js)
+ *   /ads.txt     -> Google AdSense's list of who may sell ads here (our publisher account), on every domain
  *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp.moderncentral.net (Lumen uses it)
  *   /a/...       -> Achromatize was removed (2026-12-07). A leftover service worker gets one that removes itself;
  *                   everything else there answers 410 here, without calling any other Worker.
@@ -27,6 +28,8 @@ const LANDING = [
   'https://cdn.jsdelivr.net/gh/robotlegocatman/singlefile@main/landing/index.html'
 ];
 const CACHE_SECONDS = 300;
+// Google AdSense: the publisher account allowed to sell ads on every domain this router serves (Lumen shows them).
+const ADS_TXT = 'google.com, pub-6891012004173380, DIRECT, f08c47fec0942fa0\n';
 
 export default {
   async fetch(request, env) {
@@ -40,6 +43,7 @@ export default {
     if (path === '/' && read) return landing(request);
     if (path === '/~build' && read) return buildInfo(request);
     if (path === '/~ip' && read) return whoami(request);
+    if (path === '/ads.txt' && read) return new Response(ADS_TXT, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=3600' } });
 
     if (path.startsWith('/a/~w/')) return wisp(request, path.slice(6));
     if (path === '/a' || path.startsWith('/a/')) return removed(request, path);
