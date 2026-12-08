@@ -1,5 +1,5 @@
 // A mirror of trymy.poop.skin: every request and WebSocket is passed straight through, so the landing page,
-// Lumen (pages, chat, proxying) and Achromatize all work at the mirror's own address. It runs on Hugging Face
+// Lumen (pages, chat, proxying) all work at the mirror's own address. It runs on Hugging Face
 // Spaces (<name>.hf.space; see ../huggingface) and anywhere else Deno runs.
 // Run locally with: deno run --allow-net --allow-env main.ts
 //
