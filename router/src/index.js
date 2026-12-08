@@ -4,6 +4,7 @@
  *
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
  *   /~build      -> the latest GitHub commit of Lumen (the landing card's corner)
+ *   /~ip         -> the address this visitor is counted as, and where it came from (links.js)
  *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp.moderncentral.net (Lumen uses it)
  *   /a/...       -> Achromatize was removed (2026-12-07). A leftover service worker gets one that removes itself;
  *                   everything else there answers 410 here, without calling any other Worker.
@@ -17,6 +18,7 @@
 
 import { chat, LumenChat } from './chat.js';
 import { sync } from './sync.js';
+import { whoami } from './links.js';
 export { LumenChat };
 
 const LUMEN = 'https://plain-feather-4c3e.accaltaccalt6.workers.dev';
@@ -37,6 +39,7 @@ export default {
 
     if (path === '/' && read) return landing(request);
     if (path === '/~build' && read) return buildInfo(request);
+    if (path === '/~ip' && read) return whoami(request);
 
     if (path.startsWith('/a/~w/')) return wisp(request, path.slice(6));
     if (path === '/a' || path.startsWith('/a/')) return removed(request, path);

@@ -71,3 +71,14 @@ export async function cloudFrontVisitor(headers) {
   const last = xff[xff.length - 1] || '';
   return IP_RE.test(last) ? last : '';
 }
+
+// GET /~ip: the address the router counts this visitor as, and where it read it from (to check a link works right).
+export async function whoami(request) {
+  const h = request.headers;
+  const cf = await cloudFrontVisitor(h);
+  const from = !cf ? 'direct'
+    : (h.get('cloudfront-viewer-address') || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '') === cf ? 'cloudfront-viewer-address' : 'x-forwarded-for';
+  return new Response(JSON.stringify({ ip: cf || h.get('cf-connecting-ip') || '', from, cloudfront: !!h.get('x-amz-cf-id') }), {
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+  });
+}
