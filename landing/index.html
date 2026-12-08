@@ -179,6 +179,15 @@
   .newlink-btns button:hover, .newlink-btns a:hover { background: rgba(255, 255, 255, .1); }
   .newlink-btns .primary { background: var(--text); color: #050507; border-color: transparent; }
   .newlink small { color: var(--faint); font-size: 12px; line-height: 1.45; }
+  .amazon { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .amazon-title { color: var(--muted); font-size: 12px; font-weight: 600; }
+  .amazon-list { display: flex; flex-direction: column; gap: 6px; }
+  .amazon-list a { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 36px; padding: 0 12px;
+    border-radius: 10px; border: 1px solid var(--line); background: rgba(0, 0, 0, .35); color: var(--text); text-decoration: none;
+    font: 500 13px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; }
+  .amazon-list a:hover { background: rgba(255, 255, 255, .08); }
+  .amazon-list a span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .amazon-list a b { flex: none; color: var(--faint); font: 500 11px/1 system-ui, sans-serif; }
   .note { min-height: 18px; color: var(--muted); font-size: 13px; text-align: center; }
   .note.warn { color: #fbbf24; }
 
@@ -257,6 +266,16 @@
         <button type="button" id="newLinkAgain">Another one</button>
       </div>
       <small>Every link opens this same site, made just now. Share it, bookmark it, or make another if one gets blocked. Your Lumen sign-in and settings come with you.</small>
+      <!-- Amazon CloudFront links: fixed addresses on cloudfront.net that pass everything to this site (router/src/links.js
+           lists the same names). For when all of our own domains are blocked. -->
+      <div class="amazon">
+        <div class="amazon-title">All of our domains blocked? Try an Amazon link:</div>
+        <div class="amazon-list">
+          <a href="https://dff6qg3zspaq1.cloudfront.net/" target="_blank" rel="noopener"><span>dff6qg3zspaq1.cloudfront.net</span><b>Amazon 1</b></a>
+          <a href="https://d2ok1qffa9dq4l.cloudfront.net/" target="_blank" rel="noopener"><span>d2ok1qffa9dq4l.cloudfront.net</span><b>Amazon 2</b></a>
+          <a href="https://d30uuioi1bfkeo.cloudfront.net/" target="_blank" rel="noopener"><span>d30uuioi1bfkeo.cloudfront.net</span><b>Amazon 3</b></a>
+        </div>
+      </div>
     </div>
     <p class="note" id="cloakNote" role="status"></p>
   </div>
