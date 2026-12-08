@@ -2,7 +2,7 @@
  * role: GET /~chat/insights (chat.js checks who's asking, then calls insights() here).
  *
  * The numbers come from Cloudflare's GraphQL analytics, read with the CF_ANALYTICS_TOKEN secret: an API token with
- * Account Analytics: Read and Zone Analytics: Read (nothing else). Without it the page explains how to add it.
+ * Account Analytics: Read and Zone Analytics: Read (nothing else). Without it the page explains how to add it (in the dashboard: fancy-unit-4afd → Settings → Variables and Secrets).
  * Answers are kept for a minute, so reloading the page doesn't ask Cloudflare again.
  *
  * Only the router (this Worker) counts against the free plan's 100,000 requests a day, which reset at 00:00 UTC.
