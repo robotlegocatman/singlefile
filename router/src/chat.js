@@ -68,6 +68,9 @@
  *   POST /~chat/avatar                           body: a picture up to MAX_AVATAR -> {avatar: key}; your profile picture
  *   POST /~chat/avatar/clear                     back to the letter
  *   POST /~chat/messages {..., reply_to: id}     a reply; the message shows a preview of the one it answers
+ *   @name in a message mentions that account (messages carry mentions: [{id, username}]); @everyone (everyone: true)
+ *   only works for the owner and roles with mention_everyone. Lumen highlights mentions of you in yellow.
+ *   GET  /~chat/users?q=<start of a name>        -> {users: [{id, username, avatar, role}]}: up to 8, for the @ list
  * Friends (saved on the server, private to the two people)
  *   GET  /~chat/friends                          -> {friends, incoming, outgoing}: [{id, username, avatar, role, since|at}]
  *   POST /~chat/friends/request {username}       a request; if they already asked you, you're friends now
@@ -110,8 +113,11 @@ const PERMISSIONS = {
   timeout_members: 'Time people out',
   ban_members: 'Ban and unban people',
   bypass_slowmode: 'Ignore slowmode',
-  view_mod_log: 'See the mod log'
+  view_mod_log: 'See the mod log',
+  mention_everyone: 'Use @everyone to highlight a message for everyone in the channel'
 };
+// Permissions that don't make someone staff (no mod panel for them).
+const NOT_STAFF = ['bypass_slowmode', 'mention_everyone'];
 const ALL_PERMS = Object.keys(PERMISSIONS);
 const OWNER_RANK = 1000;
 const DEFAULT_ROLES = [
@@ -357,7 +363,8 @@ export class LumenChat extends DurableObject {
       avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''"
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
-      attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER' });
+      attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER',
+      mentions: "TEXT NOT NULL DEFAULT '[]'", everyone: 'INTEGER NOT NULL DEFAULT 0' });
     this.addColumns('channels', { attachments: 'INTEGER NOT NULL DEFAULT 1' });
     this.addColumns('promo_codes', { starts: 'INTEGER NOT NULL DEFAULT 0' });
     this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_party ON messages (party_id)');
@@ -376,6 +383,14 @@ export class LumenChat extends DurableObject {
       }
       DEFAULT_CHANNELS.forEach((c, i) => this.sql.exec('INSERT OR IGNORE INTO channels (id, name, topic, position) VALUES (?, ?, ?, ?)', c.id, c.name, c.topic, i));
       this.sql.exec("UPDATE users SET role = 'member' WHERE role = 'user'; UPDATE messages SET role = 'member' WHERE role = 'user'");
+    }
+    // One time: the Admin role gets the new Mention @everyone permission (the owner always has it).
+    if (this.once('admin-mention-everyone')) {
+      const admin = this.sql.exec("SELECT perms FROM roles WHERE id = 'admin'").toArray()[0];
+      if (admin) {
+        let perms = []; try { perms = JSON.parse(admin.perms); } catch (e) {}
+        if (!perms.includes('mention_everyone')) this.sql.exec("UPDATE roles SET perms = ? WHERE id = 'admin'", JSON.stringify([...perms, 'mention_everyone']));
+      }
     }
     // One time: friends move from the old shared "friend bus" channel (which anyone could read) into their own tables.
     if (this.once('friends-from-bus')) this.moveFriendBus();
@@ -443,6 +458,7 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'delete-account') return await this.deleteAccount(user, await this.body(request));
       if (GET && route === 'me') return json({ user: this.public(user) });
       if (GET && route === 'profile') return this.profile(url);
+      if (GET && route === 'users') return this.findUsers(user, url);
       if (GET && route === 'server') return json(this.serverInfo(user));
       if (GET && route === 'messages') return this.history(user, url);
       if (POST && route === 'messages') return this.post(user, await this.body(request));
@@ -542,7 +558,7 @@ export class LumenChat extends DurableObject {
   }
 
   can(user, perm) { return user.role === 'owner' || user.perms.includes(perm); }
-  isStaff(user) { return user.role === 'owner' || user.perms.some(p => p !== 'bypass_slowmode'); }
+  isStaff(user) { return user.role === 'owner' || user.perms.some(p => !NOT_STAFF.includes(p)); }
 
   // A refusal Response, or null when allowed. perm null: any staff permission.
   need(user, perm) {
@@ -1122,7 +1138,9 @@ export class LumenChat extends DurableObject {
     if (!content && !files.length) return fail('A message needs some text. Delete it instead.');
     if (content.length > MAX_TEXT) return fail('Messages can be at most ' + MAX_TEXT + ' characters.');
     if (user.role !== 'owner' && this.limited('edit:' + user.id, 10, 10e3)) return fail('You’re editing too fast. Slow down a little.', 429);
-    this.sql.exec('UPDATE messages SET content = ?, edited = ? WHERE id = ?', content, Date.now(), msg.id);
+    const tags = this.mentionsIn(user, content);
+    this.sql.exec('UPDATE messages SET content = ?, edited = ?, mentions = ?, everyone = ? WHERE id = ?',
+      content, Date.now(), JSON.stringify(tags.mentions), tags.everyone ? 1 : 0, msg.id);
     const message = this.messageRow(msg.id);
     this.broadcast(msg.channel, { event: 'UPDATE', new: message });
     return json({ message });
@@ -1172,9 +1190,11 @@ export class LumenChat extends DurableObject {
       replyTo = target.id;
     }
     const partyId = type === 'party' ? 'party_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16) : null;
+    const tags = type === 'text' && room.id !== FRIEND_BUS ? this.mentionsIn(user, content) : { mentions: [], everyone: false };
     const saved = this.sql.exec(
-      'INSERT INTO messages (channel, user_id, username, content, type, created, role, cosmetics, attachments, party_id, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
-      room.id, user.id, user.name, content, type, Date.now(), user.role, user.equipped || '{}', JSON.stringify(files), partyId, replyTo
+      'INSERT INTO messages (channel, user_id, username, content, type, created, role, cosmetics, attachments, party_id, reply_to, mentions, everyone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
+      room.id, user.id, user.name, content, type, Date.now(), user.role, user.equipped || '{}', JSON.stringify(files), partyId, replyTo,
+      JSON.stringify(tags.mentions), tags.everyone ? 1 : 0
     ).toArray()[0];
     for (const f of files) this.sql.exec('UPDATE uploads SET message_id = ? WHERE key = ?', saved.id, f.key);
     // Keep each room to its latest KEEP_PER_ROOM messages (and their files).
@@ -1186,6 +1206,39 @@ export class LumenChat extends DurableObject {
     const message = this.messageRow(saved.id) || row({ ...saved, avatar: user.avatar });
     this.broadcast(room.id, { event: 'INSERT', new: message });
     return json({ message });
+  }
+
+  // The people a message mentions (@name, for accounts that exist) and whether it pings @everyone (only for those
+  // allowed to; anyone else's @everyone is plain text). Lumen highlights the message for the people it mentions.
+  mentionsIn(user, content) {
+    const keys = new Set();
+    for (const m of String(content).matchAll(/(^|[^a-zA-Z0-9._-])@([a-zA-Z0-9._-]{2,24})/g)) {
+      const name = m[2].toLowerCase();
+      keys.add(name);
+      const trimmed = name.replace(/\.+$/, '');   // "@sam." at the end of a sentence
+      if (trimmed.length >= 2) keys.add(trimmed);
+      if (keys.size >= 40) break;
+    }
+    keys.delete('everyone');
+    const list = [...keys];
+    const mentions = list.length
+      ? this.sql.exec(`SELECT id, name FROM users WHERE name_key IN (${list.map(() => '?').join(',')}) LIMIT 20`, ...list).toArray()
+          .map(u => ({ id: u.id, username: u.name }))
+      : [];
+    const everyone = /(^|[^a-zA-Z0-9._-])@everyone(?![a-zA-Z0-9_-])/i.test(content) && this.can(user, 'mention_everyone');
+    return { mentions, everyone };
+  }
+
+  // GET /~chat/users?q=<start of a name>: up to 8 accounts, for the @ list while typing.
+  findUsers(user, url) {
+    const q = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 24);
+    if (!/^[a-z0-9._-]*$/.test(q)) return json({ users: [] });
+    if (user.role !== 'owner' && this.limited('users:' + user.id, 30, 10e3)) return fail('Slow down a little.', 429);
+    const like = q.replace(/[!%_]/g, c => '!' + c) + '%';
+    const rows = this.sql.exec(
+      "SELECT id, name, avatar, role FROM users WHERE name_key LIKE ? ESCAPE '!' AND banned = 0 ORDER BY length(name_key), name_key LIMIT 8", like
+    ).toArray();
+    return json({ users: rows.map(r => ({ id: r.id, username: r.name, avatar: r.avatar || null, role: r.role })) });
   }
 
   broadcast(channel, payload) {
@@ -1571,9 +1624,10 @@ const MESSAGE_FROM = `FROM messages m LEFT JOIN users u ON u.id = m.user_id
 // A message as Lumen's chat code expects it (Supabase's chat_messages columns), plus the sender's role, picture and
 // cosmetics (as they are now, or as they were when it was sent if the account is gone), edits and replies.
 function row(r) {
-  let cosmetics = {}, attachments = [];
+  let cosmetics = {}, attachments = [], mentions = [];
   try { cosmetics = JSON.parse((r.live_cosmetics != null ? r.live_cosmetics : r.cosmetics) || '{}'); } catch (e) {}
   try { attachments = JSON.parse(r.attachments || '[]'); } catch (e) {}
+  try { mentions = JSON.parse(r.mentions || '[]'); } catch (e) {}
   let reply = null;
   if (r.reply_to) {
     if (r.reply_id) {
@@ -1586,7 +1640,8 @@ function row(r) {
   return {
     id: r.id, channel: r.channel, user_id: r.user_id, username: r.username, content: r.content,
     type: r.type, party_id: r.party_id || null, created_at: new Date(r.created).toISOString(), role: r.live_role || r.role || 'member', cosmetics,
-    attachments, avatar: r.avatar || null, edited_at: r.edited ? new Date(r.edited).toISOString() : null, reply
+    attachments, avatar: r.avatar || null, edited_at: r.edited ? new Date(r.edited).toISOString() : null, reply,
+    mentions, everyone: !!r.everyone
   };
 }
 
