@@ -41,7 +41,8 @@ export default {
     // Plain http:// goes to https://. Browsers turn service workers off on http:// pages, so Lumen opened that way
     // can't start Scramjet ("service workers turned off"). CloudFront's own requests (x-amz-cf-id) are left
     // alone: their visitors are already on https at CloudFront.
-    if (url.protocol === 'http:' && !request.headers.has('x-amz-cf-id')) {
+    // Testing on this computer (cf dev on localhost) stays on http.
+    if (url.protocol === 'http:' && !request.headers.has('x-amz-cf-id') && !/^(localhost|127\.0\.0\.1)$/.test(url.hostname)) {
       url.protocol = 'https:';
       return new Response(null, { status: read ? 301 : 308, headers: { location: url.toString() } });
     }
