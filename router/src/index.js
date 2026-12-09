@@ -14,12 +14,21 @@
  *   /~sync/...   -> Lumen's settings sync (one sign-in and settings for every link), in this Worker: see sync.js
  *   anything else -> Lumen, forwarded unchanged to the plain-feather Worker (as before)
  *
+ * Other people's domains reach this router too (bring your own domain). Their Lumen pages get
+ * <meta name="lumen-host" content="byod">, so Lumen uses that domain's own /~chat/ and Wisp relay. Settings sync stays
+ * off there: the domain's owner could later point it at their own server.
+ * How it's set up: Cloudflare for SaaS on the moderncentral.net zone, fallback origin byod.moderncentral.net (AAAA 100::,
+ * proxied), Workers routes "every host" (star slash star) -> this Worker and moderncentral.net/* -> none (the WordPress site).
+ * To add a domain: its owner adds a CNAME, e.g. lumen.theirdomain.com -> byod.moderncentral.net; then in the dashboard,
+ * moderncentral.net -> SSL/TLS -> Custom Hostnames -> Add Custom Hostname, with that name (validation: HTTP).
+ * The first 100 are free, then $0.10 each a month. Only add domains from people you trust.
+ *
  * CloudFront links (dxxxx.cloudfront.net) are Amazon CloudFront distributions that pass everything on to this router;
  * see links.js for the list and how the visitor's address is read behind them.
  */
 
 import { chat, LumenChat } from './chat.js';
-import { sync } from './sync.js';
+import { sync, SYNC_DOMAINS } from './sync.js';
 import { whoami } from './links.js';
 export { LumenChat };
 
@@ -59,14 +68,29 @@ export default {
     if (path === '/a' || path.startsWith('/a/')) return removed(request, path);
 
     const target = new URL(path + url.search, LUMEN);
-    return fetch(new Request(target.toString(), {
+    const res = await fetch(new Request(target.toString(), {
       method: request.method,
       headers: request.headers,
       body: read ? undefined : request.body,
       redirect: 'manual'
     }));
+    return isByod(request, url) ? markByod(res) : res;
   }
 };
+
+// Someone else's domain (a custom hostname), as opposed to ours, a workers.dev address, this computer, or a request
+// from one of our CloudFront links (those arrive with x-amz-cf-id and our own name as the host).
+function isByod(request, url) {
+  const host = url.hostname.toLowerCase();
+  if (request.headers.has('x-amz-cf-id') || /^(localhost|127\.0\.0\.1)$/.test(host) || host.endsWith('.workers.dev')) return false;
+  return !SYNC_DOMAINS.some(d => host === d || host.endsWith('.' + d));
+}
+function markByod(res) {
+  if (!(res.headers.get('content-type') || '').includes('text/html')) return res;
+  return new HTMLRewriter().on('head', {
+    element(e) { e.prepend('<meta name="lumen-host" content="byod">', { html: true }); }
+  }).transform(res);
+}
 
 // Wisp through this site: /a/~w/ is a WebSocket passed straight on to our Wisp server, so a school filter
 // that blocks wisp.moderncentral.net (or WebSockets to it) but allows poop.skin still lets sites load.
