@@ -82,12 +82,15 @@
  *                                                -> {reactions}; live {event:"REACT", message_id, reactions}
  *                                                reactions: [{emoji, count, users: [ids], names: [first few]}]
  *   POST /~chat/messages/edit {id, content}      change the text of your own message -> {event:"UPDATE"} for everyone
- *   Live: {event:"LOOK", user: {id, avatar, cosmetics, role}} when someone changes their picture or cosmetics;
- *   every message shows its sender's current picture and cosmetics.
+ *   Live: {event:"LOOK", user: {id, displayName, avatar, cosmetics, role}} when someone changes their display name,
+ *   picture or cosmetics; every message shows its sender's current display name, picture and cosmetics.
  *   POST /~chat/banner                           body: a picture up to MAX_BANNER -> {banner: key}; the picture across the top of your profile
  *   POST /~chat/banner/clear                     back to the plain color
- *   POST /~chat/profile/edit {bio, bannerColor}  bio up to MAX_BIO characters; bannerColor "#rrggbb" or null
- *   GET  /~chat/profile?id= | ?name=             -> {profile}: username, role, avatar, banner, bannerColor, bio, cosmetics, joined
+ *   POST /~chat/profile/edit {bio, bannerColor, displayName}  bio up to MAX_BIO characters; bannerColor "#rrggbb" or null;
+ *                                                displayName: the name people see (up to MAX_DISPLAY_NAME), "" or null for none.
+ *                                                Anyone can pick any display name; the username stays unique (sign-in, @mentions).
+ *   GET  /~chat/profile?id= | ?name=             -> {profile}: username, displayName, role, avatar, banner, bannerColor, bio,
+ *                                                cosmetics, joined
  *   GET  /~chat/file/<key>                       the file itself (anyone with the link; keys can't be guessed)
  * Calls (WebRTC; this server only passes the connection messages between people, the video goes person to person)
  *   POST /~chat/messages {channel, type: "party"} starts a call: a message with party_id that people click to join
@@ -170,6 +173,13 @@ const MAX_FILE = 25 * 1024 * 1024;
 const MAX_AVATAR = 1024 * 1024;
 const MAX_BANNER = 3 * 1024 * 1024;
 const MAX_BIO = 190;
+const MAX_DISPLAY_NAME = 32;
+// A display name as saved: no control, zero-width or direction characters, spaces collapsed; null when empty.
+function cleanDisplayName(v) {
+  const t = String(v ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '')
+    .replace(/\s+/g, ' ').trim();
+  return t || null;
+}
 const MAX_REACTIONS = 20;  // different emoji on one message
 const MAX_FRIENDS = 500;
 const MAX_PENDING = 50;    // requests you've sent that are still waiting
@@ -360,7 +370,7 @@ export class LumenChat extends DurableObject {
       role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
-      avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''"
+      avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''", display_name: 'TEXT'
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER',
@@ -530,7 +540,7 @@ export class LumenChat extends DurableObject {
     const token = this.bearer(request);
     if (!token) return null;
     return this.sql.exec(
-      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped, u.avatar, u.banner
+      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped, u.avatar, u.banner, u.display_name
        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, await sha256(token)
     ).toArray()[0] || null;
   }
@@ -567,7 +577,7 @@ export class LumenChat extends DurableObject {
   }
 
   public(u) {
-    const out = { id: u.id, username: u.name, role: u.role, rank: u.rank, perms: u.role === 'owner' ? ALL_PERMS : u.perms, avatar: u.avatar || null };
+    const out = { id: u.id, username: u.name, displayName: u.display_name || null, role: u.role, rank: u.rank, perms: u.role === 'owner' ? ALL_PERMS : u.perms, avatar: u.avatar || null };
     if (u.timeout_until > Date.now()) { out.timeoutUntil = u.timeout_until; out.timeoutReason = u.timeout_reason || ''; }
     return out;
   }
@@ -802,7 +812,7 @@ export class LumenChat extends DurableObject {
   profile(url) {
     const id = url.searchParams.get('id');
     const name = url.searchParams.get('name');
-    const cols = 'id, name, role, avatar, banner, banner_color, bio, equipped, created';
+    const cols = 'id, name, display_name, role, avatar, banner, banner_color, bio, equipped, created';
     let row;
     if (id) row = this.sql.exec(`SELECT ${cols} FROM users WHERE id = ?`, id).toArray()[0];
     else if (name) row = this.sql.exec(`SELECT ${cols} FROM users WHERE name_key = ?`, name.trim().toLowerCase()).toArray()[0];
@@ -811,7 +821,7 @@ export class LumenChat extends DurableObject {
     let cosmetics = {};
     try { cosmetics = JSON.parse(row.equipped || '{}'); } catch (e) {}
     return json({ profile: {
-      id: row.id, username: row.name, role: role.id, roleName: role.name, roleColor: role.color,
+      id: row.id, username: row.name, displayName: row.display_name || null, role: role.id, roleName: role.name, roleColor: role.color,
       avatar: row.avatar || null, banner: row.banner || null, bannerColor: row.banner_color || null, bio: row.bio || '',
       cosmetics, joined: row.created
     } });
@@ -861,9 +871,20 @@ export class LumenChat extends DurableObject {
       if (c !== null && !/^#[0-9a-f]{6}$/i.test(String(c))) return fail('Pick a color like #5865f2.');
       sets.push('banner_color = ?'); args.push(c === null ? null : String(c).toLowerCase());
     }
+    let renamed = false;
+    if ('displayName' in body) {
+      const name = cleanDisplayName(body.displayName);
+      if (name && [...name].length > MAX_DISPLAY_NAME) return fail('Your display name can be at most ' + MAX_DISPLAY_NAME + ' characters.');
+      if (name !== (user.display_name || null)) {
+        if (this.limited('rename:' + user.id, 10, 600e3)) return fail('Too many name changes. Wait a few minutes.', 429);
+        renamed = true;
+      }
+      sets.push('display_name = ?'); args.push(name);
+    }
     if (sets.length) this.sql.exec(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...args, user.id);
-    const row = this.sql.exec('SELECT bio, banner_color FROM users WHERE id = ?', user.id).toArray()[0];
-    return json({ bio: row.bio, bannerColor: row.banner_color });
+    if (renamed) this.announceLook(user.id);
+    const row = this.sql.exec('SELECT bio, banner_color, display_name FROM users WHERE id = ?', user.id).toArray()[0];
+    return json({ bio: row.bio, bannerColor: row.banner_color, displayName: row.display_name || null });
   }
 
   setAvatar(user, request) { return this.setPicture(user, request, 'avatar'); }
@@ -970,14 +991,14 @@ export class LumenChat extends DurableObject {
 
   friendLists(userId) {
     const people = (sql, ...args) => this.sql.exec(sql, ...args).toArray().map(r => ({
-      id: r.id, username: r.name, avatar: r.avatar || null, role: r.role, [r.since !== undefined ? 'since' : 'at']: r.since !== undefined ? r.since : r.at
+      id: r.id, username: r.name, displayName: r.display_name || null, avatar: r.avatar || null, role: r.role, [r.since !== undefined ? 'since' : 'at']: r.since !== undefined ? r.since : r.at
     }));
     return {
-      friends: people(`SELECT u.id, u.name, u.avatar, u.role, f.created AS since FROM friends f
+      friends: people(`SELECT u.id, u.name, u.display_name, u.avatar, u.role, f.created AS since FROM friends f
         JOIN users u ON u.id = CASE WHEN f.a = ? THEN f.b ELSE f.a END WHERE f.a = ? OR f.b = ? ORDER BY u.name_key`, userId, userId, userId),
-      incoming: people(`SELECT u.id, u.name, u.avatar, u.role, r.created AS at FROM friend_requests r JOIN users u ON u.id = r.from_id
+      incoming: people(`SELECT u.id, u.name, u.display_name, u.avatar, u.role, r.created AS at FROM friend_requests r JOIN users u ON u.id = r.from_id
         WHERE r.to_id = ? ORDER BY r.created DESC`, userId),
-      outgoing: people(`SELECT u.id, u.name, u.avatar, u.role, r.created AS at FROM friend_requests r JOIN users u ON u.id = r.to_id
+      outgoing: people(`SELECT u.id, u.name, u.display_name, u.avatar, u.role, r.created AS at FROM friend_requests r JOIN users u ON u.id = r.to_id
         WHERE r.from_id = ? ORDER BY r.created DESC`, userId)
     };
   }
@@ -1084,7 +1105,7 @@ export class LumenChat extends DurableObject {
     for (let i = 0; i < ids.length; i += 90) {
       const part = ids.slice(i, i + 90);
       const list = this.sql.exec(
-        `SELECT r.message_id, r.emoji, r.user_id, u.name FROM reactions r LEFT JOIN users u ON u.id = r.user_id
+        `SELECT r.message_id, r.emoji, r.user_id, COALESCE(u.display_name, u.name) AS name FROM reactions r LEFT JOIN users u ON u.id = r.user_id
          WHERE r.message_id IN (${part.map(() => '?').join(',')}) ORDER BY r.created, r.rowid`, ...part).toArray();
       for (const r of list) {
         const groups = by.get(r.message_id);
@@ -1096,6 +1117,15 @@ export class LumenChat extends DurableObject {
       }
     }
     for (const m of messages) m.reactions = by.get(m.id) || [];
+    const mentioned = [...new Set(messages.flatMap(m => (m.mentions || []).map(x => x.id)))];
+    const shown = new Map();
+    for (let i = 0; i < mentioned.length; i += 90) {
+      const part = mentioned.slice(i, i + 90);
+      for (const u of this.sql.exec(`SELECT id, display_name FROM users WHERE id IN (${part.map(() => '?').join(',')}) AND display_name IS NOT NULL`, ...part).toArray()) {
+        shown.set(u.id, u.display_name);
+      }
+    }
+    if (shown.size) for (const m of messages) for (const x of m.mentions || []) if (shown.has(x.id)) x.display_name = shown.get(x.id);
     return messages;
   }
 
@@ -1148,11 +1178,11 @@ export class LumenChat extends DurableObject {
 
   // Someone changed their picture or cosmetics: open pages redraw that person's messages.
   announceLook(userId) {
-    const u = this.sql.exec('SELECT id, avatar, equipped, role FROM users WHERE id = ?', userId).toArray()[0];
+    const u = this.sql.exec('SELECT id, display_name, avatar, equipped, role FROM users WHERE id = ?', userId).toArray()[0];
     if (!u) return;
     let cosmetics = {};
     try { cosmetics = JSON.parse(u.equipped || '{}'); } catch (e) {}
-    this.broadcastAll({ event: 'LOOK', user: { id: u.id, avatar: u.avatar || null, cosmetics, role: u.role } });
+    this.broadcastAll({ event: 'LOOK', user: { id: u.id, displayName: u.display_name || null, avatar: u.avatar || null, cosmetics, role: u.role } });
   }
 
   post(user, body) {
@@ -1236,9 +1266,10 @@ export class LumenChat extends DurableObject {
     if (user.role !== 'owner' && this.limited('users:' + user.id, 30, 10e3)) return fail('Slow down a little.', 429);
     const like = q.replace(/[!%_]/g, c => '!' + c) + '%';
     const rows = this.sql.exec(
-      "SELECT id, name, avatar, role FROM users WHERE name_key LIKE ? ESCAPE '!' AND banned = 0 ORDER BY length(name_key), name_key LIMIT 8", like
+      `SELECT id, name, display_name, avatar, role FROM users WHERE (name_key LIKE ? ESCAPE '!' OR lower(display_name) LIKE ? ESCAPE '!')
+       AND banned = 0 ORDER BY name_key LIKE ? ESCAPE '!' DESC, length(name_key), name_key LIMIT 8`, like, like, like
     ).toArray();
-    return json({ users: rows.map(r => ({ id: r.id, username: r.name, avatar: r.avatar || null, role: r.role })) });
+    return json({ users: rows.map(r => ({ id: r.id, username: r.name, displayName: r.display_name || null, avatar: r.avatar || null, role: r.role })) });
   }
 
   broadcast(channel, payload) {
@@ -1492,7 +1523,7 @@ export class LumenChat extends DurableObject {
       const party = this.sql.exec("SELECT channel, user_id, type FROM messages WHERE party_id = ?", String(body.call)).toArray()[0];
       if (!party || party.type !== 'party') return fail('This call has ended.', 410);
       if (!this.room(user, party.channel)) return fail('You can’t join that call.', 403);
-      entry = { user: user.id, name: user.name, avatar: user.avatar || null, call: String(body.call), host: party.user_id,
+      entry = { user: user.id, name: user.display_name || user.name, avatar: user.avatar || null, call: String(body.call), host: party.user_id,
         channel: party.channel, muted: !!body.muted, camOn: !!body.camOn };
     } else {
       const room = this.room(user, body.channel);
@@ -1615,9 +1646,9 @@ export class LumenChat extends DurableObject {
 }
 
 // Messages joined with their sender (current picture, cosmetics and role) and the message they reply to.
-const MESSAGE_COLS = `m.*, u.avatar AS avatar, u.equipped AS live_cosmetics, u.role AS live_role,
+const MESSAGE_COLS = `m.*, u.avatar AS avatar, u.display_name AS display_name, u.equipped AS live_cosmetics, u.role AS live_role,
   rp.id AS reply_id, rp.user_id AS reply_user_id, rp.username AS reply_username, rp.content AS reply_content,
-  rp.type AS reply_type, rp.attachments AS reply_attachments, ru.avatar AS reply_avatar`;
+  rp.type AS reply_type, rp.attachments AS reply_attachments, ru.avatar AS reply_avatar, ru.display_name AS reply_display_name`;
 const MESSAGE_FROM = `FROM messages m LEFT JOIN users u ON u.id = m.user_id
   LEFT JOIN messages rp ON rp.id = m.reply_to LEFT JOIN users ru ON ru.id = rp.user_id`;
 
@@ -1633,12 +1664,12 @@ function row(r) {
     if (r.reply_id) {
       let replyFiles = 0;
       try { replyFiles = JSON.parse(r.reply_attachments || '[]').length; } catch (e) {}
-      reply = { id: r.reply_id, user_id: r.reply_user_id, username: r.reply_username, avatar: r.reply_avatar || null,
+      reply = { id: r.reply_id, user_id: r.reply_user_id, username: r.reply_username, display_name: r.reply_display_name || null, avatar: r.reply_avatar || null,
         content: String(r.reply_content || '').slice(0, 160), type: r.reply_type, files: replyFiles };
     } else reply = { id: r.reply_to, missing: true };
   }
   return {
-    id: r.id, channel: r.channel, user_id: r.user_id, username: r.username, content: r.content,
+    id: r.id, channel: r.channel, user_id: r.user_id, username: r.username, display_name: r.display_name || null, content: r.content,
     type: r.type, party_id: r.party_id || null, created_at: new Date(r.created).toISOString(), role: r.live_role || r.role || 'member', cosmetics,
     attachments, avatar: r.avatar || null, edited_at: r.edited ? new Date(r.edited).toISOString() : null, reply,
     mentions, everyone: !!r.everyone
