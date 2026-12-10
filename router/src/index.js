@@ -74,9 +74,22 @@ export default {
       body: read ? undefined : request.body,
       redirect: 'manual'
     }));
-    return isByod(request, url) ? markByod(res) : res;
+    const out = SCRAMJET_FILES.test(path) ? keepAnHour(res) : res;
+    return isByod(request, url) ? markByod(out) : out;
   }
 };
+
+// Scramjet's own files (not Lumen's lumen-scramjet.js, not the service worker sj-sw.js) come from Lumen with
+// "check again every time", so every proxied page asked for them again (about 36,000 requests a day). Browsers
+// may keep these for an hour. They only change when Scramjet itself is upgraded: after that, a browser can
+// keep the old copy for up to an hour.
+const SCRAMJET_FILES = /^\/LumenProxy\/Scramjet\/(scramjet(_bundled)?\.(js|mjs|wasm)|(Controller|transport)\/[\w.-]+\.m?js)$/;
+function keepAnHour(res) {
+  if (res.status !== 200 && res.status !== 304) return res;
+  const out = new Response(res.body, res);
+  out.headers.set('cache-control', 'public, max-age=3600');
+  return out;
+}
 
 // Someone else's domain (a custom hostname), as opposed to ours, a workers.dev address, this computer, or a request
 // from one of our CloudFront links (those arrive with x-amz-cf-id and our own name as the host).
