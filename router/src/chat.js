@@ -53,6 +53,10 @@
  *                                                see insights.js; needs the CF_ANALYTICS_TOKEN secret)
  *   GET  /~chat/insights/ga                      -> Google Analytics visitors for the same page (owner and Admin role;
  *                                                see analytics.js; needs the GA_PROPERTY_ID and GA_SERVICE_KEY secrets)
+ *   GET  /~chat/insights/chat                    -> {servers: {total, today, week, members}, files: {bytes, objects, measuredAt,
+ *                                                source, cap, freeLimit}}: custom servers and the file bucket's size (owner
+ *                                                and Admin role). files comes from Cloudflare's R2 numbers (source
+ *                                                "cloudflare", via CF_ANALYTICS_TOKEN), or else this server's own count ("tracked").
  *   GET  /~chat/promo/list                       -> {codes:[{code, lux, items, msg, max_uses, uses, starts, expires, created}],
  *                                                items:[{id, category}]} (items a code can give)
  *   POST /~chat/promo/add {code, lux, items?, uses?, starts?, expires?, msg?}   live at once (uses 0 = unlimited,
@@ -121,7 +125,7 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { handleSync } from './sync.js';
-import { insights } from './insights.js';
+import { insights, r2Storage } from './insights.js';
 import { analytics } from './analytics.js';
 import { cloudFrontVisitor } from './links.js';
 
@@ -543,6 +547,10 @@ export class LumenChat extends DurableObject {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await insights(this.env));
       }
+      if (GET && route === 'insights/chat') {
+        if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
+        return json(await this.chatStats());
+      }
       if (route.startsWith('promo/')) {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can manage promo codes.', 403);
         if (GET && route === 'promo/list') return json({ codes: this.promoList(), items: Object.entries(CATALOG).map(([id, c]) => ({ id, category: c[0] })) });
@@ -792,6 +800,25 @@ export class LumenChat extends DurableObject {
     if (dm && (dm[1] === user.id || dm[2] === user.id)) return fail('You can only message people on your friends list.', 403);
     if (CS_CHANNEL.test(String(channelId || ''))) return fail('That channel is gone, or you’re not in its server anymore.', 403);
     return fail(text, 403);
+  }
+
+  // For the insights page: how many custom servers there are, and how much the file bucket holds.
+  async chatStats() {
+    const now = Date.now(), today = now - now % DAY_MS;
+    const n = (sql, ...args) => this.sql.exec(sql, ...args).one().n;
+    const r2 = await r2Storage(this.env);
+    const files = r2 ? { ...r2, source: 'cloudflare' }
+      : { bytes: await this.storedBytes(), objects: n('SELECT (SELECT COUNT(*) FROM uploads) + (SELECT COUNT(*) FROM file_sizes) AS n'), measuredAt: new Date(now).toISOString(), source: 'tracked' };
+    return {
+      at: new Date(now).toISOString(),
+      servers: {
+        total: n('SELECT COUNT(*) AS n FROM cservers'),
+        today: n('SELECT COUNT(*) AS n FROM cservers WHERE created >= ?', today),
+        week: n('SELECT COUNT(*) AS n FROM cservers WHERE created >= ?', today - 6 * DAY_MS),
+        members: n('SELECT COUNT(*) AS n FROM cserver_members')
+      },
+      files: { ...files, cap: FILES_CAP, freeLimit: 10 * 1000 ** 3 }
+    };
   }
 
   // Custom servers -----------------------------------------------------------------------------------------

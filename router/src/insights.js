@@ -60,6 +60,33 @@ const QUERY = `query($a:String!,$today:Time!,$now:Time!,$day:Time!,$week:Date!,$
     httpRequestsAdaptiveGroups(limit:5000, filter:{datetime_geq:$today, datetime_leq:$now}, orderBy:[count_DESC]){count dimensions{clientRequestHTTPHost clientRequestPath edgeResponseStatus}}
   }}}`;
 
+// How much the chat's file bucket (R2, binding FILES) holds, as Cloudflare measures it (about every 30 minutes),
+// read with the same token. null when it can't be read (no token, or the token lacks the permission).
+const R2_BUCKET = 'lumen-chat-files';
+const R2_QUERY = `query($a:String!,$from:Time!,$to:Time!){viewer{accounts(filter:{accountTag:$a}){
+  r2StorageAdaptiveGroups(limit:1, filter:{datetime_geq:$from, datetime_leq:$to, bucketName:"${R2_BUCKET}"}, orderBy:[datetime_DESC]){max{payloadSize metadataSize objectCount} dimensions{datetime}}
+}}}`;
+let keptR2 = null; // { at, data }
+
+export async function r2Storage(env) {
+  if (!env.CF_ANALYTICS_TOKEN) return null;
+  if (keptR2 && Date.now() - keptR2.at < 5 * 60000) return keptR2.data;
+  const now = new Date();
+  try {
+    const res = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + env.CF_ANALYTICS_TOKEN, 'content-type': 'application/json' },
+      body: JSON.stringify({ query: R2_QUERY, variables: { a: ACCOUNT, from: new Date(now - 3 * 86400e3).toISOString(), to: now.toISOString() } })
+    });
+    const out = await res.json().catch(() => null);
+    const g = out && out.data && out.data.viewer.accounts[0] && out.data.viewer.accounts[0].r2StorageAdaptiveGroups[0];
+    if (!res.ok || !g) return null;
+    const data = { bytes: g.max.payloadSize + g.max.metadataSize, objects: g.max.objectCount, measuredAt: g.dimensions.datetime };
+    keptR2 = { at: Date.now(), data };
+    return data;
+  } catch (e) { return null; }
+}
+
 let kept = null; // { at, data }
 
 export async function insights(env) {
