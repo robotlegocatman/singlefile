@@ -98,6 +98,25 @@
  *       then CALL_JOIN / CALL_UPDATE / CALL_LEAVE / SIGNAL {from, data} / CALL_END. Send {type:"signal", to, data},
  *       {type:"state", muted, camOn} or {type:"leave"}. The call ends when the person who started it leaves, or
  *       everyone does; its message becomes type "party_ended" (sent to the room as {event:"UPDATE", new}).
+ * Custom servers (anyone can make one; people join with its invite code)
+ *   Each has a name, an icon link, categories and channels, and members with a server role: owner, admin, mod, vip
+ *   or member. Its channels are rooms like any other (channel id srv_<12 hex>_<8 hex>), so messages, files, replies,
+ *   reactions, calls and live updates all work the same; only the server's members (and Lumen staff with
+ *   manage_messages) can open them. Server mods and admins can delete messages there from people ranked below them.
+ *   GET  /~chat/servers                          -> {servers: [server]}: the ones you're in. server = {id, name, icon, ownerId,
+ *                                                ownerName, myRole, canManage, invite, members, categories: [{id, name}],
+ *                                                channels: [{id, name, topic, categoryId}]}
+ *   POST /~chat/servers/create {name, icon, categories, channels}  -> {server}; you're its owner
+ *   POST /~chat/servers/update {id, name?, icon?, categories?, channels?}  admins: a channel without a known id is new,
+ *                                                and a channel left out is deleted with its messages
+ *   POST /~chat/servers/join {invite}            the code (or a link with #invite=<code>) -> {server}
+ *   POST /~chat/servers/invite {id}              admins: a new code; the old one stops working
+ *   POST /~chat/servers/leave {id}               (the owner deletes the server instead)
+ *   POST /~chat/servers/delete {id}              the owner: the server, its channels and their messages
+ *   GET  /~chat/servers/members?id=              -> {members: [{id, username, displayName, avatar, role}]}
+ *   POST /~chat/servers/member {id, user, role}  admins: give a member a role below their own; {id, user, kick: true}
+ *                                                (mods too): remove them (they can join again with the invite)
+ *   Live: {event:"SERVERS"} to the members' open pages whenever a server they're in changes (or they're removed).
  */
 
 import { DurableObject } from 'cloudflare:workers';
@@ -138,6 +157,14 @@ const MAX_CHANNELS = 50;
 const MAX_ROLES = 30;
 
 const FRIEND_BUS = '__lumen_friend_events__';
+// Custom servers: ids, their channels' ids, roles, and limits.
+const CS_ID = /^srv_[0-9a-f]{12}$/;
+const CS_CHANNEL = /^(srv_[0-9a-f]{12})_[0-9a-f]{8}$/;
+const CS_RANK = { member: 0, vip: 1, mod: 2, admin: 3, owner: 4 };
+const MAX_CS_OWNED = 10, MAX_CS_JOINED = 100, MAX_CS_CHANNELS = 50, MAX_CS_CATEGORIES = 20;
+const cleanServerName = v => String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim().slice(0, 36);
+// An icon is an https link to a picture, or nothing (''). null: not allowed.
+const cleanIcon = v => { const s = String(v ?? '').trim(); return !s ? '' : s.length <= 500 && /^https:\/\/[^\s"'<>`\\]+$/.test(s) ? s : null; };
 const NAME_RE = /^[a-zA-Z0-9._-]{2,24}$/;
 const ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const DM_RE = new RegExp('^dm_(' + ID_RE + ')_(' + ID_RE + ')$');
@@ -365,6 +392,11 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS uploads (key TEXT PRIMARY KEY, user_id TEXT NOT NULL, channel TEXT NOT NULL, name TEXT NOT NULL,
         type TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, message_id INTEGER);
       CREATE TABLE IF NOT EXISTS file_sizes (key TEXT PRIMARY KEY, size INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS cservers (id TEXT PRIMARY KEY, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT '',
+        owner_id TEXT NOT NULL, invite TEXT NOT NULL UNIQUE, layout TEXT NOT NULL DEFAULT '{}', created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS cserver_members (server_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
+        joined INTEGER NOT NULL, PRIMARY KEY (server_id, user_id));
+      CREATE INDEX IF NOT EXISTS cserver_members_by_user ON cserver_members (user_id);
     `);
     this.addColumns('users', {
       role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
@@ -484,6 +516,7 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'banner') return await this.setBanner(user, request);
       if (POST && route === 'banner/clear') return this.clearBanner(user);
       if (POST && route === 'profile/edit') return this.editProfile(user, await this.body(request));
+      if (route === 'servers' || route.startsWith('servers/')) return await this.customServers(user, route, request, url);
 
       if (route.startsWith('mod/') || route.startsWith('admin/')) {
         const body = POST ? await this.body(request) : {};
@@ -689,8 +722,8 @@ export class LumenChat extends DurableObject {
     if (action === 'create') {
       if (!name) return fail('Channel names can use letters, numbers, - and _.');
       if (list.length >= MAX_CHANNELS) return fail('That’s the most channels a server can have.');
-      // Ids starting dm_ or __ belong to DMs and the friend bus.
-      const base = /^(dm_|__)/.test(name) ? 'c-' + name : name;
+      // Ids starting dm_, __ or srv_ belong to DMs, the friend bus and custom servers.
+      const base = /^(dm_|__|srv_)/.test(name) ? 'c-' + name : name;
       let id = base, n = 2;
       while (list.some(c => c.id === id)) id = base + '-' + n++;
       this.sql.exec('INSERT INTO channels (id, name, topic, position, slowmode, view_role, post_role, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -739,6 +772,14 @@ export class LumenChat extends DurableObject {
     const dm = DM_RE.exec(channelId);
     // A DM only opens while the two people are friends (history comes back if they become friends again).
     if (dm) return (dm[1] === user.id || dm[2] === user.id) && dm[1] !== dm[2] && this.areFriends(dm[1], dm[2]) ? { id: channelId, special: true, attachments: true } : null;
+    const cs = CS_CHANNEL.exec(channelId);
+    if (cs) {
+      // A custom server's channel: for its members (and Lumen staff who can manage messages).
+      const srv = this.csRow(cs[1]);
+      const ch = srv && this.csLayout(srv).channels.find(c => c.id === channelId);
+      if (!ch || (!this.csMember(srv.id, user.id) && !this.can(user, 'manage_messages'))) return null;
+      return { id: channelId, name: ch.name, special: true, attachments: true, server: srv.id };
+    }
     const row = this.sql.exec('SELECT * FROM channels WHERE id = ?', channelId).toArray()[0];
     const c = row && this.channel(row);
     if (!c || c.viewRank > user.rank) return null;
@@ -749,7 +790,270 @@ export class LumenChat extends DurableObject {
   roomFail(user, channelId, text) {
     const dm = DM_RE.exec(String(channelId || ''));
     if (dm && (dm[1] === user.id || dm[2] === user.id)) return fail('You can only message people on your friends list.', 403);
+    if (CS_CHANNEL.test(String(channelId || ''))) return fail('That channel is gone, or you’re not in its server anymore.', 403);
     return fail(text, 403);
+  }
+
+  // Custom servers -----------------------------------------------------------------------------------------
+
+  async customServers(user, route, request, url) {
+    if (request.method === 'GET') {
+      if (route === 'servers') return json({ servers: this.csList(user) });
+      if (route === 'servers/members') return this.csMembers(user, url.searchParams.get('id'));
+      return fail('Not found', 404);
+    }
+    if (request.method !== 'POST') return fail('Not found', 404);
+    const body = await this.body(request);
+    if (route === 'servers/create') return this.csCreate(user, body);
+    if (route === 'servers/join') return this.csJoin(user, body);
+    if (route === 'servers/update') return this.csUpdate(user, body);
+    if (route === 'servers/invite') return this.csNewInvite(user, body);
+    if (route === 'servers/leave') return this.csLeave(user, body);
+    if (route === 'servers/delete') return this.csDelete(user, body);
+    if (route === 'servers/member') return this.csSetMember(user, body);
+    return fail('Not found', 404);
+  }
+
+  csRow(id) { return CS_ID.test(String(id || '')) ? this.sql.exec('SELECT * FROM cservers WHERE id = ?', id).toArray()[0] || null : null; }
+
+  csLayout(row) {
+    try {
+      const l = JSON.parse(row.layout || '{}');
+      return { categories: Array.isArray(l.categories) ? l.categories : [], channels: Array.isArray(l.channels) ? l.channels : [] };
+    } catch (e) { return { categories: [], channels: [] }; }
+  }
+
+  csMember(serverId, userId) {
+    return this.sql.exec('SELECT role FROM cserver_members WHERE server_id = ? AND user_id = ?', serverId, userId).toArray()[0] || null;
+  }
+
+  // Someone's rank in a server: their role there, or -1 if they aren't in it. Lumen's owner counts as an admin.
+  csRank(user, serverId) {
+    const m = this.csMember(serverId, user.id);
+    const r = m ? (CS_RANK[m.role] ?? 0) : -1;
+    return user.role === 'owner' ? Math.max(r, CS_RANK.admin) : r;
+  }
+
+  // A server as the page sees it (for someone in it, or Lumen's owner).
+  csView(row, user) {
+    const m = this.csMember(row.id, user.id);
+    const myRole = m ? m.role : null;
+    const owner = this.sql.exec('SELECT name, display_name FROM users WHERE id = ?', row.owner_id).toArray()[0];
+    const layout = this.csLayout(row);
+    return {
+      id: row.id, name: row.name, icon: row.icon || '', ownerId: row.owner_id, ownerName: owner ? owner.name : '',
+      myRole, canManage: this.csRank(user, row.id) >= CS_RANK.admin, invite: row.invite,
+      members: this.sql.exec('SELECT COUNT(*) AS n FROM cserver_members WHERE server_id = ?', row.id).one().n,
+      categories: layout.categories, channels: layout.channels
+    };
+  }
+
+  csList(user) {
+    return this.sql.exec('SELECT s.* FROM cserver_members m JOIN cservers s ON s.id = m.server_id WHERE m.user_id = ? ORDER BY m.joined, s.id', user.id)
+      .toArray().map(r => this.csView(r, user));
+  }
+
+  csServer(user, row) { return json({ server: this.csView(row, user) }); }
+
+  // A server for someone allowed at least `rank` there; throws a refusal otherwise.
+  csNeed(user, id, rank, what) {
+    const row = this.csRow(id);
+    if (!row) throw oops('That server is gone.', 404);
+    const have = this.csRank(user, row.id);
+    if (have < 0) throw oops('You’re not in that server.', 403);
+    if (have < rank) throw oops('Only ' + what + ' can do that.', 403);
+    return row;
+  }
+
+  // Checks the categories and channels a page sends. Channels keep their id only if the server already had it;
+  // others get a new one. Categories are just labels (any short id); channels in a missing category go uncategorized.
+  csCleanLayout(serverId, body, old) {
+    const cats = Array.isArray(body.categories) ? body.categories : old.categories;
+    const chans = Array.isArray(body.channels) ? body.channels : old.channels;
+    if (cats.length > MAX_CS_CATEGORIES) throw oops('A server can have at most ' + MAX_CS_CATEGORIES + ' categories.');
+    if (!chans.length) throw oops('Keep at least one channel.');
+    if (chans.length > MAX_CS_CHANNELS) throw oops('A server can have at most ' + MAX_CS_CHANNELS + ' channels.');
+    const categories = [], catIds = new Set();
+    for (const c of cats) {
+      let id = String(c && c.id || '');
+      if (!/^[\w-]{1,24}$/.test(id) || catIds.has(id)) id = 'cat_' + hex(crypto.getRandomValues(new Uint8Array(4)));
+      const name = cleanServerName(c && c.name).slice(0, 32) || 'Category';
+      catIds.add(id);
+      categories.push({ id, name });
+    }
+    const had = new Set(old.channels.map(c => c.id)), used = new Set();
+    const channels = chans.map(c => {
+      let id = String(c && c.id || '');
+      if (!had.has(id) || used.has(id)) id = serverId + '_' + hex(crypto.getRandomValues(new Uint8Array(4)));
+      used.add(id);
+      const name = String(c && c.name || '').trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9_-]/g, '').slice(0, 32) || 'channel';
+      const topic = String(c && c.topic || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120);
+      const categoryId = catIds.has(String(c && c.categoryId || '')) ? String(c.categoryId) : '';
+      return { id, name, topic, categoryId };
+    });
+    return { categories, channels };
+  }
+
+  csNewCode() {
+    for (;;) {
+      const code = hex(crypto.getRandomValues(new Uint8Array(6)));
+      if (!this.sql.exec('SELECT 1 FROM cservers WHERE invite = ?', code).toArray().length) return code;
+    }
+  }
+
+  csCreate(user, body) {
+    const name = cleanServerName(body.name);
+    if (!name) return fail('Give your server a name.');
+    const icon = cleanIcon(body.icon);
+    if (icon === null) return fail('The icon has to be an https:// link to a picture.');
+    if (this.sql.exec('SELECT COUNT(*) AS n FROM cservers WHERE owner_id = ?', user.id).one().n >= MAX_CS_OWNED) return fail('You can own at most ' + MAX_CS_OWNED + ' servers.', 409);
+    if (this.sql.exec('SELECT COUNT(*) AS n FROM cserver_members WHERE user_id = ?', user.id).one().n >= MAX_CS_JOINED) return fail('You’re in the most servers you can be in (' + MAX_CS_JOINED + '). Leave one first.', 409);
+    if (user.role !== 'owner' && this.limited('cs-create:' + user.id, 5, 3600e3)) return fail('You’re making servers too fast. Try again later.', 429);
+    let id;
+    do id = 'srv_' + hex(crypto.getRandomValues(new Uint8Array(6))); while (this.csRow(id));
+    const layout = this.csCleanLayout(id, body, { categories: [], channels: [] });
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('INSERT INTO cservers (id, name, icon, owner_id, invite, layout, created) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        id, name, icon, user.id, this.csNewCode(), JSON.stringify(layout), now);
+      this.sql.exec("INSERT INTO cserver_members (server_id, user_id, role, joined) VALUES (?, ?, 'owner', ?)", id, user.id, now);
+    });
+    return this.csServer(user, this.csRow(id));
+  }
+
+  csJoin(user, body) {
+    const given = String(body.invite || '').trim();
+    const code = (/invite[=/]([0-9a-f]{12})\b/i.exec(given) || [])[1] || (/^[0-9a-f]{12}$/i.test(given) ? given : '');
+    if (user.role !== 'owner' && this.limited('cs-join:' + user.id, 20, 600e3)) return fail('Too many tries. Wait a few minutes.', 429);
+    const row = code && this.sql.exec('SELECT * FROM cservers WHERE invite = ?', code.toLowerCase()).toArray()[0];
+    if (!row) return fail('That invite doesn’t work. It may have been reset; ask for a new one.', 404);
+    if (!this.csMember(row.id, user.id)) {
+      if (this.sql.exec('SELECT COUNT(*) AS n FROM cserver_members WHERE user_id = ?', user.id).one().n >= MAX_CS_JOINED) return fail('You’re in the most servers you can be in (' + MAX_CS_JOINED + '). Leave one first.', 409);
+      this.sql.exec("INSERT INTO cserver_members (server_id, user_id, role, joined) VALUES (?, ?, 'member', ?)", row.id, user.id, Date.now());
+      this.csTell(row.id);
+    }
+    return this.csServer(user, row);
+  }
+
+  csUpdate(user, body) {
+    const row = this.csNeed(user, body.id, CS_RANK.admin, 'server admins');
+    const name = 'name' in body ? cleanServerName(body.name) : row.name;
+    if (!name) return fail('Give your server a name.');
+    const icon = 'icon' in body ? cleanIcon(body.icon) : row.icon;
+    if (icon === null) return fail('The icon has to be an https:// link to a picture.');
+    const old = this.csLayout(row);
+    const layout = this.csCleanLayout(row.id, body, old);
+    const kept = new Set(layout.channels.map(c => c.id));
+    const gone = old.channels.map(c => c.id).filter(id => !kept.has(id));
+    this.sql.exec('UPDATE cservers SET name = ?, icon = ?, layout = ? WHERE id = ?', name, icon, JSON.stringify(layout), row.id);
+    for (const ch of gone) this.csDropChannel(ch);
+    this.csTell(row.id);
+    return this.csServer(user, this.csRow(row.id));
+  }
+
+  csNewInvite(user, body) {
+    const row = this.csNeed(user, body.id, CS_RANK.admin, 'server admins');
+    this.sql.exec('UPDATE cservers SET invite = ? WHERE id = ?', this.csNewCode(), row.id);
+    this.csTell(row.id);
+    return this.csServer(user, this.csRow(row.id));
+  }
+
+  csLeave(user, body) {
+    const row = this.csRow(body.id);
+    if (!row || !this.csMember(row.id, user.id)) return json({ ok: true });
+    if (row.owner_id === user.id) return fail('You own this server, so you can’t leave it. Delete it instead.', 409);
+    this.csRemoveMember(row.id, user.id);
+    return json({ ok: true });
+  }
+
+  csDelete(user, body) {
+    const row = this.csRow(body.id);
+    if (!row) return json({ ok: true });
+    if (row.owner_id !== user.id && user.role !== 'owner') return fail('Only the server’s owner can delete it.', 403);
+    this.csDestroy(row.id);
+    return json({ ok: true });
+  }
+
+  csMembers(user, id) {
+    const row = this.csRow(id);
+    if (!row) return fail('That server is gone.', 404);
+    if (this.csRank(user, row.id) < 0 && !this.can(user, 'manage_messages')) return fail('You’re not in that server.', 403);
+    const rows = this.sql.exec(`SELECT u.id, u.name, u.display_name, u.avatar, m.role FROM cserver_members m JOIN users u ON u.id = m.user_id
+      WHERE m.server_id = ? ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'mod' THEN 2 WHEN 'vip' THEN 3 ELSE 4 END, u.name_key LIMIT 500`, row.id).toArray();
+    return json({ members: rows.map(r => ({ id: r.id, username: r.name, displayName: r.display_name || null, avatar: r.avatar || null, role: r.role })) });
+  }
+
+  csSetMember(user, body) {
+    const kick = !!body.kick;
+    const row = this.csNeed(user, body.id, kick ? CS_RANK.mod : CS_RANK.admin, kick ? 'server mods and admins' : 'server admins');
+    const targetId = String(body.user || '');
+    const t = this.csMember(row.id, targetId);
+    if (!t) return fail('They’re not in this server.', 404);
+    if (targetId === user.id) return fail('You can’t do that to yourself.');
+    const mine = this.csRank(user, row.id);
+    if ((CS_RANK[t.role] ?? 0) >= mine) return fail('You can only do that to people ranked below you in this server.', 403);
+    if (kick) {
+      this.csRemoveMember(row.id, targetId);
+      return json({ ok: true });
+    }
+    const role = String(body.role || '');
+    if (!(role in CS_RANK) || role === 'owner') return fail('No such role.');
+    if (CS_RANK[role] >= mine) return fail('You can only give roles below your own.', 403);
+    this.sql.exec('UPDATE cserver_members SET role = ? WHERE server_id = ? AND user_id = ?', role, row.id, targetId);
+    this.csTell(row.id);
+    return json({ ok: true });
+  }
+
+  // Takes someone out of a server: their open pages there are told and hung up.
+  csRemoveMember(serverId, userId) {
+    this.sql.exec('DELETE FROM cserver_members WHERE server_id = ? AND user_id = ?', serverId, userId);
+    this.csTell(serverId, [userId]);
+    this.csHangUp(serverId, userId);
+  }
+
+  // Deletes a server with its channels' messages and files.
+  csDestroy(serverId) {
+    const people = this.sql.exec('SELECT user_id FROM cserver_members WHERE server_id = ?', serverId).toArray().map(r => r.user_id);
+    this.dropMessageFiles('substr(channel, 1, 17) = ?', serverId + '_');
+    this.sql.exec('DELETE FROM messages WHERE substr(channel, 1, 17) = ?', serverId + '_');
+    this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE message_id IS NULL AND substr(channel, 1, 17) = ?', serverId + '_').toArray().map(r => r.key));
+    this.sql.exec('DELETE FROM cserver_members WHERE server_id = ?', serverId);
+    this.sql.exec('DELETE FROM cservers WHERE id = ?', serverId);
+    this.csTell(null, people);
+    this.csHangUp(serverId, null);
+  }
+
+  csDropChannel(channelId) {
+    this.dropMessageFiles('channel = ?', channelId);
+    this.sql.exec('DELETE FROM messages WHERE channel = ?', channelId);
+    for (const ws of this.ctx.getWebSockets(channelId)) this.hangUp(ws, 'channel deleted');
+  }
+
+  // Closes the room sockets (not calls) someone (or everyone, userId null) has open in a server's channels.
+  csHangUp(serverId, userId) {
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = att(ws);
+      if (a.call || typeof a.channel !== 'string' || !a.channel.startsWith(serverId + '_')) continue;
+      if (userId && a.user !== userId) continue;
+      this.hangUp(ws, 'left server');
+    }
+  }
+
+  // Marks a room socket gone (broadcast skips it from now on, even if the close doesn't reach the page), then closes it.
+  hangUp(ws, why) {
+    try { ws.serializeAttachment({ ...att(ws), gone: true }); } catch (e) {}
+    try { ws.close(4004, why); } catch (e) {}
+  }
+
+  // {event:"SERVERS"} to the open pages of a server's members (and anyone in `extra`).
+  csTell(serverId, extra = []) {
+    const ids = new Set(extra);
+    if (serverId) for (const r of this.sql.exec('SELECT user_id FROM cserver_members WHERE server_id = ?', serverId).toArray()) ids.add(r.user_id);
+    if (!ids.size) return;
+    const live = JSON.stringify({ event: 'SERVERS' });
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ids.has(att(ws).user)) { try { ws.send(live); } catch (e) {} }
+    }
   }
 
   // Accounts -----------------------------------------------------------------------------------------------
@@ -797,6 +1101,8 @@ export class LumenChat extends DurableObject {
     const row = this.sql.exec('SELECT salt, hash FROM users WHERE id = ?', user.id).toArray()[0];
     if (!row || !sameHex(await pbkdf2(String(body.password || ''), row.salt), row.hash)) return fail('Wrong password.', 403);
     this.purgeMessages(user.id);
+    for (const s of this.sql.exec('SELECT id FROM cservers WHERE owner_id = ?', user.id).toArray()) this.csDestroy(s.id);
+    for (const m of this.sql.exec('SELECT server_id FROM cserver_members WHERE user_id = ?', user.id).toArray()) this.csRemoveMember(m.server_id, user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
     for (const t of ['sessions', 'owned', 'redeemed', 'reactions']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
@@ -1274,7 +1580,10 @@ export class LumenChat extends DurableObject {
 
   broadcast(channel, payload) {
     const live = JSON.stringify(payload);
-    for (const ws of this.ctx.getWebSockets(channel)) { try { ws.send(live); } catch (e) {} }
+    for (const ws of this.ctx.getWebSockets(channel)) {
+      if (CS_CHANNEL.test(channel) && att(ws).gone) continue; // removed from that server
+      try { ws.send(live); } catch (e) {}
+    }
   }
 
   broadcastAll(payload) {
@@ -1287,7 +1596,11 @@ export class LumenChat extends DurableObject {
       Number(body.id) || 0).toArray()[0];
     if (!msg) return fail('That message is already gone.', 404);
     const own = msg.user_id === user.id;
-    if (!own) {
+    // In a custom server, its mods and admins can delete messages from people ranked below them there.
+    const cs = CS_CHANNEL.exec(msg.channel);
+    const serverMod = cs && this.csRank(user, cs[1]) >= CS_RANK.mod
+      && this.csRank({ id: msg.user_id, role: msg.author_role }, cs[1]) < this.csRank(user, cs[1]);
+    if (!own && !serverMod) {
       if (!this.can(user, 'manage_messages')) return fail('You can only delete your own messages.', 403);
       if (this.roleOf(msg.author_role || 'member').rank >= user.rank) return fail('You can’t delete messages from someone of your rank or higher.', 403);
       this.log(user, 'delete message', msg.username, '#' + msg.channel + ': ' + msg.content.slice(0, 200));
