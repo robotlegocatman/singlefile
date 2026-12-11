@@ -9,7 +9,7 @@
 #   - pass every request (pages, chat, Wisp WebSockets) on to the router at byod.moderncentral.net, saying which
 #     domain it was for and who the visitor is. The router believes that only from this server's address.
 # Oracle's own firewall (the subnet's security list) must also let TCP 80 and 443 in from 0.0.0.0/0.
-# After it runs: point byod4.moderncentral.net (DNS only, not proxied) at this server's public IPv4 address.
+# After it runs: put this server's public IPv4 address in RELAY_IPS (router/src/relay.js) and push.
 set -euo pipefail
 
 apt-get update

@@ -23,8 +23,8 @@
  * To add a domain: its owner adds a CNAME, e.g. lumen.theirdomain.com -> byod.moderncentral.net; then in the dashboard,
  * moderncentral.net -> SSL/TLS -> Custom Hostnames -> Add Custom Hostname, with that name (validation: HTTP).
  * The first 100 are free, then $0.10 each a month. Only add domains from people you trust.
- * With an A record instead (a root domain whose DNS can't CNAME): point it at byod4.moderncentral.net's IPv4 address,
- * the relay server, and nothing needs adding here; the relay gets the certificate itself. See relay.js.
+ * With an A record instead (a root domain whose DNS can't CNAME): point it at the relay server's IPv4 address
+ * (RELAY_IPS in relay.js), and nothing needs adding here; the relay gets the certificate itself. See relay.js.
  *
  * CloudFront links (dxxxx.cloudfront.net) are Amazon CloudFront distributions that pass everything on to this router;
  * see links.js for the list and how the visitor's address is read behind them.
