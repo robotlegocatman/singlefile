@@ -6,7 +6,8 @@
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
  *   /~build      -> the latest GitHub commit of Lumen (the landing card's corner)
  *   /~ip         -> the address this visitor is counted as, and where it came from (links.js)
- *   /ads.txt     -> Google AdSense's list of who may sell ads here (our publisher account), on every domain
+ *   /~relay/allow -> the IPv4 relay's "may I get a certificate for this domain?" check (relay.js)
+ *   /ads.txt   -> Google AdSense's list of who may sell ads here (our publisher account), on every domain
  *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp.moderncentral.net (Lumen uses it)
  *   /a/...       -> Achromatize was removed (2026-12-07). A leftover service worker gets one that removes itself;
  *                   everything else there answers 410 here, without calling any other Worker.
@@ -22,6 +23,8 @@
  * To add a domain: its owner adds a CNAME, e.g. lumen.theirdomain.com -> byod.moderncentral.net; then in the dashboard,
  * moderncentral.net -> SSL/TLS -> Custom Hostnames -> Add Custom Hostname, with that name (validation: HTTP).
  * The first 100 are free, then $0.10 each a month. Only add domains from people you trust.
+ * With an A record instead (a root domain whose DNS can't CNAME): point it at byod4.moderncentral.net's IPv4 address,
+ * the relay server, and nothing needs adding here; the relay gets the certificate itself. See relay.js.
  *
  * CloudFront links (dxxxx.cloudfront.net) are Amazon CloudFront distributions that pass everything on to this router;
  * see links.js for the list and how the visitor's address is read behind them.
@@ -30,6 +33,7 @@
 import { chat, LumenChat } from './chat.js';
 import { sync, SYNC_DOMAINS } from './sync.js';
 import { whoami } from './links.js';
+import { fromRelay, relayAllow } from './relay.js';
 export { LumenChat };
 
 const LUMEN = 'https://plain-feather-4c3e.accaltaccalt6.workers.dev';
@@ -62,6 +66,7 @@ export default {
     if (path === '/' && read) return landing(request);
     if (path === '/~build' && read) return buildInfo(request);
     if (path === '/~ip' && read) return whoami(request);
+    if (path === '/~relay/allow' && read) return relayAllow(url);
     if (path === '/ads.txt' && read) return new Response(ADS_TXT, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=3600' } });
 
     if (path.startsWith('/a/~w/')) return wisp(request, path.slice(6));
@@ -75,7 +80,7 @@ export default {
       redirect: 'manual'
     }));
     const out = SCRAMJET_FILES.test(path) ? keepAnHour(res) : res;
-    return isByod(request, url) ? markByod(out) : out;
+    return isByod(request, url) || (await fromRelay(request.headers)) ? markByod(out) : out;
   }
 };
 

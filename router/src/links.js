@@ -18,6 +18,8 @@ export const CLOUDFRONT_LINKS = [
 
 export const isCloudFrontLink = host => CLOUDFRONT_LINKS.includes(String(host || '').toLowerCase());
 
+import { relayVisitor } from './relay.js';
+
 const RANGES_URL = 'https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips';
 const DAY = 24 * 3600;
 let ranges = null; // { until, list: [[net, mask], ...] }
@@ -78,9 +80,10 @@ export async function cloudFrontVisitor(headers) {
 export async function whoami(request) {
   const h = request.headers;
   const cf = await cloudFrontVisitor(h);
-  const from = !cf ? 'direct'
+  const relayed = cf ? '' : await relayVisitor(h);
+  const from = relayed ? 'relay' : !cf ? 'direct'
     : (h.get('cloudfront-viewer-address') || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '') === cf ? 'cloudfront-viewer-address' : 'x-forwarded-for';
-  return new Response(JSON.stringify({ ip: cf || h.get('cf-connecting-ip') || '', from, cloudfront: !!h.get('x-amz-cf-id') }), {
+  return new Response(JSON.stringify({ ip: cf || relayed || h.get('cf-connecting-ip') || '', from, cloudfront: !!h.get('x-amz-cf-id') }), {
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
   });
 }

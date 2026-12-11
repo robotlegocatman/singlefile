@@ -128,6 +128,7 @@ import { handleSync } from './sync.js';
 import { insights, r2Storage } from './insights.js';
 import { analytics } from './analytics.js';
 import { cloudFrontVisitor } from './links.js';
+import { relayVisitor } from './relay.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
@@ -268,6 +269,7 @@ const ONLINE_MAX = 5000; // open home pages counted at once; more are turned awa
 // The visitor's address for per-address limits (sign-ups, logins), as x-lumen-ip. A mirror (mirror/deno) answers
 // from its own address, so it passes the visitor's on, signed with the MIRROR_KEY secret; anyone else's claim is dropped.
 // A CloudFront link's request comes from CloudFront, which says whose it is (links.js checks that it is CloudFront).
+// The IPv4 relay says the same way (relay.js checks that it is the relay).
 const IP_RE = /^[0-9a-fA-F.:]{2,45}$/;
 async function withVisitorIp(request, env) {
   const headers = new Headers(request.headers);
@@ -275,7 +277,7 @@ async function withVisitorIp(request, env) {
   const trusted = !!env.MIRROR_KEY && headers.get('x-lumen-mirror-key') === env.MIRROR_KEY && IP_RE.test(claimed);
   headers.delete('x-lumen-mirror-key');
   headers.delete('x-lumen-client-ip');
-  headers.set('x-lumen-ip', trusted ? claimed : ((await cloudFrontVisitor(headers)) || headers.get('cf-connecting-ip') || ''));
+  headers.set('x-lumen-ip', trusted ? claimed : ((await cloudFrontVisitor(headers)) || (await relayVisitor(headers)) || headers.get('cf-connecting-ip') || ''));
   return new Request(request, { headers });
 }
 
