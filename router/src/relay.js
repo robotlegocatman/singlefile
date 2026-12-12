@@ -10,7 +10,8 @@
  * there (cf-connecting-ip), the same way links.js trusts CloudFront; anyone else's are ignored. Empty = no relay yet.
  *
  *   GET /~relay/allow?domain=their.domain  Caddy asks this before getting a certificate: yes (200) only if that
- *                                          name's A record points at the relay and it isn't one of our own names.
+ *                                          name's A record points at the relay and it isn't one of our own names,
+ *                                          or it is the relay's own IP address (Lumen at https://<relay IP>).
  */
 
 import { SYNC_DOMAINS } from './sync.js';
@@ -48,6 +49,9 @@ export async function relayVisitor(headers) {
 export async function relayAllow(url) {
   const domain = (url.searchParams.get('domain') || '').toLowerCase().replace(/\.$/, '');
   const no = (why, status = 403) => new Response(why + '\n', { status, headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } });
+  // The relay's own address (https://<relay IP>, a short-lived Let's Encrypt IP certificate). Caddy asks about it too,
+  // because browsers send no name for an IP and the catch-all on-demand site answers those connections.
+  if (RELAY_IPS.includes(domain)) return new Response('ok\n', { headers: { 'cache-control': 'no-store' } });
   if (!NAME_RE.test(domain)) return no('not a domain name', 400);
   if (SYNC_DOMAINS.some(d => domain === d || domain.endsWith('.' + d))) return no('one of our own names');
   let ips, mine;
