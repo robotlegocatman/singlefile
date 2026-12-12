@@ -15,7 +15,7 @@
 
 import { SYNC_DOMAINS } from './sync.js';
 
-export const RELAY_IPS = [];
+export const RELAY_IPS = ['152.67.253.197'];   // the Oracle Always Free relay (lumen-relay, us-sanjose-1)
 const IP_RE = /^[0-9a-fA-F.:]{2,45}$/;
 const NAME_RE = /^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 

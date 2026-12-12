@@ -74,6 +74,9 @@
  *   POST /~chat/messages {..., reply_to: id}     a reply; the message shows a preview of the one it answers
  *   @name in a message mentions that account (messages carry mentions: [{id, username}]); @everyone (everyone: true)
  *   only works for the owner and roles with mention_everyone. Lumen highlights mentions of you in yellow.
+ *   GET  /~chat/mentions                         -> {total, servers: {official|srv_…: n}, channels: {id: n}, first}: unread
+ *                                                mentions of you (@you, @everyone, replies to you) in channels you can open
+ *   POST /~chat/mentions/read {channel} | {all: true}   mark them read; your open pages get {event:"MENTIONS"}
  *   GET  /~chat/users?q=<start of a name>        -> {users: [{id, username, avatar, role}]}: up to 8, for the @ list
  * Friends (saved on the server, private to the two people)
  *   GET  /~chat/friends                          -> {friends, incoming, outgoing}: [{id, username, avatar, role, since|at}]
@@ -403,12 +406,15 @@ export class LumenChat extends DurableObject {
       CREATE TABLE IF NOT EXISTS cserver_members (server_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
         joined INTEGER NOT NULL, PRIMARY KEY (server_id, user_id));
       CREATE INDEX IF NOT EXISTS cserver_members_by_user ON cserver_members (user_id);
+      CREATE TABLE IF NOT EXISTS mention_reads (user_id TEXT NOT NULL, channel TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, channel));
     `);
     this.addColumns('users', {
       role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
-      avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''", display_name: 'TEXT'
+      avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''", display_name: 'TEXT',
+      mentions_read: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER',
@@ -416,6 +422,9 @@ export class LumenChat extends DurableObject {
     this.addColumns('channels', { attachments: 'INTEGER NOT NULL DEFAULT 1' });
     this.addColumns('promo_codes', { starts: 'INTEGER NOT NULL DEFAULT 0' });
     this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_party ON messages (party_id)');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_created ON messages (created)');
+    // One time: mention counts start now, so old mentions don't show up as unread all at once.
+    if (this.once('mentions-start')) this.sql.exec('UPDATE users SET mentions_read = ?', Date.now());
     // One time: clear the accounts and messages made while testing the server, before Lumen used it.
     if (this.once('cleared-tests')) this.sql.exec('DELETE FROM messages; DELETE FROM sessions; DELETE FROM users');
     // One time: remove the three accounts from the browser test of Lumen's chat screen.
@@ -512,6 +521,8 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'messages') return this.post(user, await this.body(request));
       if (POST && route === 'messages/edit') return this.editMessage(user, await this.body(request));
       if (POST && route === 'messages/react') return this.react(user, await this.body(request));
+      if (GET && route === 'mentions') return json(this.mentionCounts(user));
+      if (POST && route === 'mentions/read') return this.readMentions(user, await this.body(request));
       if (GET && route === 'friends') return json(this.friendLists(user.id));
       if (POST && route.startsWith('friends/')) return this.friendAction(user, route.slice(8), await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
@@ -1492,7 +1503,7 @@ export class LumenChat extends DurableObject {
   }
 
   editMessage(user, body) {
-    const msg = this.sql.exec('SELECT id, channel, user_id, type, attachments FROM messages WHERE id = ?', Number(body.id) || 0).toArray()[0];
+    const msg = this.sql.exec('SELECT id, channel, user_id, type, attachments, mentions, everyone FROM messages WHERE id = ?', Number(body.id) || 0).toArray()[0];
     if (!msg) return fail('That message is gone.', 404);
     if (msg.user_id !== user.id) return fail('You can only edit your own messages.', 403);
     if (msg.type !== 'text' || msg.channel === FRIEND_BUS) return fail('That message can’t be edited.');
@@ -1508,6 +1519,8 @@ export class LumenChat extends DurableObject {
       content, Date.now(), JSON.stringify(tags.mentions), tags.everyone ? 1 : 0, msg.id);
     const message = this.messageRow(msg.id);
     this.broadcast(msg.channel, { event: 'UPDATE', new: message });
+    this.pingMentions({ ...msg, reply_to: null });   // the people it mentioned before
+    this.pingMentions({ ...msg, mentions: JSON.stringify(tags.mentions), everyone: tags.everyone ? 1 : 0, reply_to: null });
     return json({ message });
   }
 
@@ -1570,7 +1583,71 @@ export class LumenChat extends DurableObject {
     }
     const message = this.messageRow(saved.id) || row({ ...saved, avatar: user.avatar });
     this.broadcast(room.id, { event: 'INSERT', new: message });
+    this.pingMentions(saved);
     return json({ message });
+  }
+
+  // Unread mentions of you: @you, @everyone and replies to your messages, from other people, newer than when you
+  // last read that channel (or marked everything read). Only channels you can open now count; DMs don't.
+  mentionCounts(user) {
+    const me = this.sql.exec('SELECT created, mentions_read FROM users WHERE id = ?', user.id).toArray()[0];
+    const since = Math.max(me ? me.created : 0, me ? me.mentions_read : 0, Date.now() - 30 * DAY_MS);
+    const rows = this.sql.exec(
+      `SELECT m.channel, COUNT(*) AS n, MIN(m.id) AS first FROM messages m
+       LEFT JOIN mention_reads r ON r.user_id = ? AND r.channel = m.channel
+       WHERE m.created > ? AND m.created > COALESCE(r.at, 0) AND m.user_id != ? AND m.type = 'text' AND m.channel NOT LIKE 'dm!_%' ESCAPE '!'
+         AND (m.everyone = 1 OR m.mentions LIKE ? OR m.reply_to IN (SELECT id FROM messages WHERE user_id = ? AND created > ?))
+       GROUP BY m.channel`,
+      user.id, since, user.id, '%"id":"' + user.id + '"%', user.id, since - 30 * DAY_MS
+    ).toArray();
+    const out = { total: 0, servers: {}, channels: {}, first: null };
+    for (const r of rows) {
+      if (!this.room(user, r.channel)) continue;   // a channel you can't see (anymore)
+      const cs = CS_CHANNEL.exec(r.channel);
+      const server = cs ? cs[1] : 'official';
+      out.channels[r.channel] = r.n;
+      out.servers[server] = (out.servers[server] || 0) + r.n;
+      out.total += r.n;
+      if (!out.first || r.first < out.first.id) out.first = { channel: r.channel, server, id: r.first };
+    }
+    return out;
+  }
+
+  readMentions(user, body) {
+    const now = Date.now();
+    if (body && body.all) {
+      this.sql.exec('UPDATE users SET mentions_read = ? WHERE id = ?', now, user.id);
+      this.sql.exec('DELETE FROM mention_reads WHERE user_id = ?', user.id);
+    } else {
+      const channel = String((body && body.channel) || '');
+      if (!this.room(user, channel)) return fail('You can’t open that channel.', 403);
+      this.sql.exec('INSERT INTO mention_reads (user_id, channel, at) VALUES (?, ?, ?) ON CONFLICT (user_id, channel) DO UPDATE SET at = excluded.at',
+        user.id, channel, now);
+    }
+    this.toUser(user.id, { event: 'MENTIONS' });   // your other tabs clear their badges too
+    return json(this.mentionCounts(user));
+  }
+
+  // A message mentions or replies to people (or @everyone): their open pages refresh their mention counts.
+  pingMentions(msg) {
+    if (!msg || msg.type !== 'text' || DM_RE.test(msg.channel)) return;
+    const live = JSON.stringify({ event: 'MENTIONS', channel: msg.channel });
+    if (msg.everyone) {
+      for (const ws of this.ctx.getWebSockets()) { const a = att(ws); if (a.user && !a.call && a.user !== msg.user_id) { try { ws.send(live); } catch (e) {} } }
+      return;
+    }
+    let ids = [];
+    try { ids = JSON.parse(msg.mentions || '[]').map(m => m && m.id); } catch (e) {}
+    if (msg.reply_to) {
+      const to = this.sql.exec('SELECT user_id FROM messages WHERE id = ?', msg.reply_to).toArray()[0];
+      if (to) ids.push(to.user_id);
+    }
+    for (const id of new Set(ids)) if (id && id !== msg.user_id) this.toUser(id, live);
+  }
+
+  toUser(userId, payload) {
+    const live = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    for (const ws of this.ctx.getWebSockets('u:' + userId)) { try { ws.send(live); } catch (e) {} }
   }
 
   // The people a message mentions (@name, for accounts that exist) and whether it pings @everyone (only for those
@@ -1621,7 +1698,7 @@ export class LumenChat extends DurableObject {
   }
 
   deleteMessage(user, body) {
-    const msg = this.sql.exec('SELECT m.id, m.channel, m.user_id, m.username, m.content, u.role AS author_role FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.id = ?',
+    const msg = this.sql.exec('SELECT m.id, m.channel, m.user_id, m.username, m.content, m.type, m.mentions, m.everyone, m.reply_to, u.role AS author_role FROM messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.id = ?',
       Number(body.id) || 0).toArray()[0];
     if (!msg) return fail('That message is already gone.', 404);
     const own = msg.user_id === user.id;
@@ -1635,6 +1712,7 @@ export class LumenChat extends DurableObject {
       this.log(user, 'delete message', msg.username, '#' + msg.channel + ': ' + msg.content.slice(0, 200));
     }
     this.dropMessageFiles('id = ?', msg.id);
+    this.pingMentions(msg);   // before the delete, so a reply still finds who it answered
     this.sql.exec('DELETE FROM messages WHERE id = ?', msg.id);
     this.broadcast(msg.channel, { event: 'DELETE', old: { id: msg.id, channel: msg.channel } });
     return json({ ok: true });
@@ -1886,7 +1964,7 @@ export class LumenChat extends DurableObject {
     if (!t || t.until < Date.now()) return fail('Ticket expired. Reconnect.', 401);
     const pair = new WebSocketPair();
     if (t.call) return this.joinCall(pair, t);
-    this.ctx.acceptWebSocket(pair[1], [t.channel]);
+    this.ctx.acceptWebSocket(pair[1], [t.channel, 'u:' + t.user]);   // 'u:<id>': mention updates reach any room you have open
     pair[1].serializeAttachment({ user: t.user, channel: t.channel });
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
