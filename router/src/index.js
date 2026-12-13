@@ -8,7 +8,7 @@
  *   /~ip         -> the address this visitor is counted as, and where it came from (links.js)
  *   /~relay/allow -> the IPv4 relay's "may I get a certificate for this domain?" check (relay.js)
  *   /ads.txt   -> Google AdSense's list of who may sell ads here (our publisher account), on every domain
- *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp.moderncentral.net (Lumen uses it)
+ *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp or wisp2.moderncentral.net, split 2:3 (Lumen uses it)
  *   /a/...       -> Achromatize was removed (2026-12-07). A leftover service worker gets one that removes itself;
  *                   everything else there answers 410 here, without calling any other Worker.
  *   /~chat/...   -> Lumen's chat server (accounts and live rooms), in this Worker: see chat.js
@@ -110,18 +110,43 @@ function markByod(res) {
   }).transform(res);
 }
 
-// Wisp through this site: /a/~w/ is a WebSocket passed straight on to our Wisp server, so a school filter
-// that blocks wisp.moderncentral.net (or WebSockets to it) but allows poop.skin still lets sites load.
-// Lumen tries this route and the direct one and keeps whichever answers first.
-const WISP = 'https://wisp.moderncentral.net/wisp/';
-function wisp(request, rest) {
+// Wisp through this site: /a/~w/ is a WebSocket passed straight on to one of our Wisp servers, so a school filter
+// that blocks the wisp addresses (or WebSockets to them) but allows poop.skin still lets sites load.
+// Lumen uses this route first on a mirror and as its last fallback on our own domains.
+// Each connection goes to a server picked at random by weight, the same split Lumen uses when it connects
+// directly (WISP_POOL in robotlegocatman/lumen, LumenProxy/Scramjet/lumen-scramjet.js): keep the two in step.
+// If that server doesn't take the WebSocket, the other one is tried, so one server being down doesn't break
+// the route.
+const WISP_SERVERS = [
+  { url: 'https://wisp.moderncentral.net/wisp/', weight: 2 },  // Mac mini
+  { url: 'https://wisp2.moderncentral.net/wisp/', weight: 3 }, // Oracle Cloud
+];
+function wispOrder() {
+  const pool = WISP_SERVERS.slice(), order = [];
+  while (pool.length) {
+    let r = Math.random() * pool.reduce((n, s) => n + s.weight, 0), i = 0;
+    while (i < pool.length - 1 && (r -= pool[i].weight) >= 0) i++;
+    order.push(pool.splice(i, 1)[0].url);
+  }
+  return order;
+}
+async function wisp(request, rest) {
   if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket') {
     return new Response('This address only takes WebSocket connections.', { status: 426, headers: { upgrade: 'websocket', 'content-type': 'text/plain; charset=utf-8' } });
   }
   if (!/^[\w\-\/]*$/.test(rest)) return new Response('Not found', { status: 404 });
   const headers = new Headers(request.headers);
   headers.delete('host');
-  return fetch(WISP + rest, { headers });
+  let failed = null;
+  for (const base of wispOrder()) {
+    try {
+      const res = await fetch(base + rest, { headers });
+      if (res.status === 101) return res;
+      if (failed) failed.body?.cancel();
+      failed = res;          // e.g. 502/530 from Cloudflare when the server or its tunnel is down
+    } catch (err) { /* unreachable: try the next server */ }
+  }
+  return failed || new Response('The Wisp servers are not responding right now.', { status: 502, headers: { 'content-type': 'text/plain; charset=utf-8' } });
 }
 
 async function landing(request) {
