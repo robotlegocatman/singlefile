@@ -8,7 +8,7 @@
  *   /~ip         -> the address this visitor is counted as, and where it came from (links.js)
  *   /~relay/allow -> the IPv4 relay's "may I get a certificate for this domain?" check (relay.js)
  *   /ads.txt   -> Google AdSense's list of who may sell ads here (our publisher account), on every domain
- *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp or wisp2.moderncentral.net, split 3:2 (Lumen uses it)
+ *   /a/~w/...    -> Wisp relay: a WebSocket passed on to wisp or wisp2.moderncentral.net, split 2:3 (Lumen uses it)
  *   /a/...       -> Achromatize was removed (2026-12-07). A leftover service worker gets one that removes itself;
  *                   everything else there answers 410 here, without calling any other Worker.
  *   /~chat/...   -> Lumen's chat server (accounts and live rooms), in this Worker: see chat.js
@@ -113,12 +113,13 @@ function markByod(res) {
 // Wisp through this site: /a/~w/ is a WebSocket passed straight on to one of our Wisp servers, so a school filter
 // that blocks the wisp addresses (or WebSockets to them) but allows poop.skin still lets sites load.
 // Lumen uses this route first on a mirror and as its last fallback on our own domains.
-// Each connection goes to a server picked at random by weight, the same 3:2 split Lumen uses when it connects
-// directly (robotlegocatman/lumen, LumenProxy/Scramjet/lumen-scramjet.js). If that server doesn't take the
-// WebSocket, the other one is tried, so one server being down doesn't break the route.
+// Each connection goes to a server picked at random by weight, the same split Lumen uses when it connects
+// directly (WISP_POOL in robotlegocatman/lumen, LumenProxy/Scramjet/lumen-scramjet.js): keep the two in step.
+// If that server doesn't take the WebSocket, the other one is tried, so one server being down doesn't break
+// the route.
 const WISP_SERVERS = [
-  { url: 'https://wisp.moderncentral.net/wisp/', weight: 3 },  // Mac mini
-  { url: 'https://wisp2.moderncentral.net/wisp/', weight: 2 }, // Oracle Cloud
+  { url: 'https://wisp.moderncentral.net/wisp/', weight: 2 },  // Mac mini
+  { url: 'https://wisp2.moderncentral.net/wisp/', weight: 3 }, // Oracle Cloud
 ];
 function wispOrder() {
   const pool = WISP_SERVERS.slice(), order = [];
