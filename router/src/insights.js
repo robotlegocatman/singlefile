@@ -23,7 +23,7 @@ const ROUTER = 'fancy-unit-4afd';
 
 // Names that don't run the router (Worker routes with no Worker, or another Worker's custom domain), and the
 // bare poop.skin / moderncentral.net, which the wildcard routes don't cover. Keep in step with the zones' routes.
-const MC_SKIP = new Set(['www', 'wisp', 'mcdash', 'm', 'autodiscover', 'onestopshop', 'www.onestopshop', 'static.funnel', 'ftp',
+const MC_SKIP = new Set(['www', 'wisp', 'wisp2', 'mcdash', 'm', 'autodiscover', 'onestopshop', 'www.onestopshop', 'static.funnel', 'ftp',
   'ssh3d', 'kappa', 'static', 'mainsail', 'ah', 'chowclicker']);
 function runsRouter(host) {
   host = host.toLowerCase();
