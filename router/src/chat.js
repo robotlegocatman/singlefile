@@ -408,6 +408,7 @@ export class LumenChat extends DurableObject {
       CREATE INDEX IF NOT EXISTS cserver_members_by_user ON cserver_members (user_id);
       CREATE TABLE IF NOT EXISTS mention_reads (user_id TEXT NOT NULL, channel TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (user_id, channel));
+      CREATE TABLE IF NOT EXISTS user_prefs (user_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL);
     `);
     this.addColumns('users', {
       role: "TEXT NOT NULL DEFAULT 'member'", banned: 'INTEGER NOT NULL DEFAULT 0', ban_reason: 'TEXT',
@@ -480,6 +481,32 @@ export class LumenChat extends DurableObject {
     for (const [name, def] of Object.entries(cols)) if (!have.has(name)) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
   }
 
+  // Lumen settings kept with the account (Settings > Customize): one small JSON object per account, by section
+  // (appearance, ...). The page loads it on sign-in, and saves a section when it changes.
+  prefs(user) {
+    const r = this.sql.exec('SELECT data, updated FROM user_prefs WHERE user_id = ?', user.id).toArray()[0];
+    let prefs = {};
+    try { prefs = r ? JSON.parse(r.data) : {}; } catch (e) {}
+    return { prefs, updated: r ? r.updated : 0 };
+  }
+  savePrefs(user, body) {
+    if (this.limited('prefs:' + user.id, 30, 60 * 1000)) return fail('Too many changes at once. Try again in a minute.', 429);
+    const set = body && body.set;
+    if (!set || typeof set !== 'object' || Array.isArray(set)) return fail('Nothing to save.');
+    const prefs = this.prefs(user).prefs;
+    for (const [k, v] of Object.entries(set)) {
+      if (!/^[a-z][a-z0-9_]{0,31}$/.test(k)) return fail('Bad setting name.');
+      if (v === null) delete prefs[k];
+      else if (typeof v === 'object' && !Array.isArray(v)) prefs[k] = v;
+      else return fail('Bad setting.');
+    }
+    const data = JSON.stringify(prefs);
+    if (data.length > 16 * 1024) return fail('Those settings are too big to save.', 413);
+    const updated = Date.now();
+    this.sql.exec('INSERT INTO user_prefs (user_id, data, updated) VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET data = excluded.data, updated = excluded.updated', user.id, data, updated);
+    return json({ prefs, updated });
+  }
+
   // At most `max` hits per `ms` for `key`. In memory only: resets if the object sleeps, which is fine.
   limited(key, max, ms) {
     const now = Date.now();
@@ -514,6 +541,8 @@ export class LumenChat extends DurableObject {
       }
       if (POST && route === 'delete-account') return await this.deleteAccount(user, await this.body(request));
       if (GET && route === 'me') return json({ user: this.public(user) });
+      if (GET && route === 'prefs') return json(this.prefs(user));
+      if (POST && route === 'prefs') return this.savePrefs(user, await this.body(request));
       if (GET && route === 'profile') return this.profile(url);
       if (GET && route === 'users') return this.findUsers(user, url);
       if (GET && route === 'server') return json(this.serverInfo(user));
@@ -1144,7 +1173,7 @@ export class LumenChat extends DurableObject {
     for (const s of this.sql.exec('SELECT id FROM cservers WHERE owner_id = ?', user.id).toArray()) this.csDestroy(s.id);
     for (const m of this.sql.exec('SELECT server_id FROM cserver_members WHERE user_id = ?', user.id).toArray()) this.csRemoveMember(m.server_id, user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
-    for (const t of ['sessions', 'owned', 'redeemed', 'reactions']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
+    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
       UNION SELECT to_id FROM friend_requests WHERE from_id = ? UNION SELECT from_id FROM friend_requests WHERE to_id = ?`,
       user.id, user.id, user.id, user.id).toArray().map(r => r.id);
