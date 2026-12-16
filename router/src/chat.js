@@ -21,6 +21,8 @@
  *   POST /~chat/logout
  *   POST /~chat/delete-account {password}       deletes the account and all its messages
  *   GET  /~chat/me                              -> {user}  (id, username, role, rank, perms, timeoutUntil)
+ *   GET  /~chat/boot                            -> {me, prefs, wallet, servers, friends, mentions}: what each of those GETs
+ *                                                  answers, in one request (Lumen asks for all of them as a page starts)
  *   GET  /~chat/profile?id=<id> | ?name=<name>  -> {profile} (or null)
  *   GET  /~chat/server                          -> {channels you can see, roles, permissions, me}
  * Chat
@@ -549,6 +551,10 @@ export class LumenChat extends DurableObject {
       }
       if (POST && route === 'delete-account') return await this.deleteAccount(user, await this.body(request));
       if (GET && route === 'me') return json({ user: this.public(user) });
+      if (GET && route === 'boot') return json({
+        me: { user: this.public(user) }, prefs: this.prefs(user), wallet: { wallet: this.wallet(user.id) },
+        servers: { servers: this.csList(user) }, friends: this.friendLists(user.id), mentions: this.mentionCounts(user)
+      });
       if (GET && route === 'prefs') return json(this.prefs(user));
       if (POST && route === 'prefs') return this.savePrefs(user, await this.body(request));
       if (GET && route === 'profile') return this.profile(url);

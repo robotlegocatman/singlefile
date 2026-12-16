@@ -79,20 +79,26 @@ export default {
       body: read ? undefined : request.body,
       redirect: 'manual'
     }));
-    const out = SCRAMJET_FILES.test(path) ? keepAnHour(res) : res;
+    const keep = KEEP_AN_HOUR.test(path) ? 3600 : KEEP_TEN_MINUTES.test(path) ? 600 : 0;
+    const out = keep ? keepFor(res, keep) : res;
     return isByod(request, url) || (await fromRelay(request.headers)) ? markByod(out) : out;
   }
 };
 
-// Scramjet's own files (not Lumen's lumen-scramjet.js, not the service worker sj-sw.js) come from Lumen with
-// "check again every time", so every proxied page asked for them again (about 36,000 requests a day). Browsers
-// may keep these for an hour. They only change when Scramjet itself is upgraded: after that, a browser can
-// keep the old copy for up to an hour.
-const SCRAMJET_FILES = /^\/LumenProxy\/Scramjet\/(scramjet(_bundled)?\.(js|mjs|wasm)|(Controller|transport)\/[\w.-]+\.m?js)$/;
-function keepAnHour(res) {
+// Lumen's files come from Lumen with "check again every time", so every page (and every page opened in the proxy)
+// asked for them again. Browsers may keep these for a while instead; each request they skip is one the router
+// doesn't count against the daily limit.
+//  An hour: Scramjet's and Ultraviolet's own files, which only change when they're upgraded, and Scramjet's
+//   service worker sj-sw.js. Lumen registers that worker with updateViaCache: 'all' (Scramjet/lumen-scramjet.js),
+//   so the browser's check for a newer one, after every page opened in the proxy, is answered from this copy.
+//   After a change, a browser can keep the old copy for up to an hour.
+//  Ten minutes: Lumen's own loaders and settings for them, which change with Lumen more often.
+const KEEP_AN_HOUR = /^\/LumenProxy\/(sj-sw\.js|Scramjet\/(scramjet(_bundled)?\.(js|mjs|wasm)|(Controller|transport)\/[\w.-]+\.m?js)|uv\/uv\.(bundle|client|handler|sw)\.js)$/;
+const KEEP_TEN_MINUTES = /^\/LumenProxy\/(Scramjet\/lumen-scramjet\.js|uv\/(lumen-uv|uv\.config)\.js)$/;
+function keepFor(res, seconds) {
   if (res.status !== 200 && res.status !== 304) return res;
   const out = new Response(res.body, res);
-  out.headers.set('cache-control', 'public, max-age=3600');
+  out.headers.set('cache-control', 'public, max-age=' + seconds);
   return out;
 }
 
