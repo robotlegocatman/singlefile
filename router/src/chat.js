@@ -434,6 +434,22 @@ export class LumenChat extends DurableObject {
     this.addColumns('promo_codes', { starts: 'INTEGER NOT NULL DEFAULT 0' });
     this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_party ON messages (party_id)');
     this.sql.exec('CREATE INDEX IF NOT EXISTS messages_by_created ON messages (created)');
+    // Mention counts (mentionCounts) read these instead of every recent message: who each message mentions or replies
+    // to, one row per person (filled as messages are posted or edited), and the @everyone messages by time.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mention_index (user_id TEXT NOT NULL, message_id INTEGER NOT NULL, channel TEXT NOT NULL,
+        created INTEGER NOT NULL, PRIMARY KEY (user_id, message_id));
+      CREATE INDEX IF NOT EXISTS mention_index_by_message ON mention_index (message_id);
+      CREATE INDEX IF NOT EXISTS mention_index_by_created ON mention_index (created);
+      CREATE INDEX IF NOT EXISTS messages_everyone ON messages (created) WHERE everyone = 1;
+    `);
+    // One time: fill mention_index from the last 31 days of messages (counts only look back 30).
+    this.ctx.storage.transactionSync(() => {
+      if (!this.once('mention-index')) return;
+      const ids = this.sql.exec("SELECT id FROM messages WHERE created > ? AND type = 'text' AND (mentions != '[]' OR reply_to IS NOT NULL)",
+        Date.now() - 31 * DAY_MS).toArray();
+      for (const r of ids) this.indexMentions(r.id, true);
+    });
     // One time: mention counts start now, so old mentions don't show up as unread all at once.
     if (this.once('mentions-start')) this.sql.exec('UPDATE users SET mentions_read = ?', Date.now());
     // One time: clear the accounts and messages made while testing the server, before Lumen used it.
@@ -474,7 +490,11 @@ export class LumenChat extends DurableObject {
       this.sql.exec('UPDATE users SET lux = lux + 21000 WHERE id = ?', OWNER_IDS[0]);
     }
     if (OWNER_IDS.length) this.sql.exec(`UPDATE users SET role = 'owner' WHERE id IN (${OWNER_IDS.map(() => '?').join(',')})`, ...OWNER_IDS);
-    this.sql.exec(`UPDATE users SET role = 'member' WHERE role = 'owner' AND id NOT IN (${OWNER_IDS.map(() => '?').join(',') || "''"})`, ...OWNER_IDS);
+    // Taking the owner role from anyone not in OWNER_IDS reads every account, and this constructor runs every time the
+    // object wakes from hibernation, many times a day: so only when OWNER_IDS changes.
+    if (this.once('owners:' + OWNER_IDS.join(','))) {
+      this.sql.exec(`UPDATE users SET role = 'member' WHERE role = 'owner' AND id NOT IN (${OWNER_IDS.map(() => '?').join(',') || "''"})`, ...OWNER_IDS);
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     this.tickets = new Map();   // ticket -> {user, channel, until}
     this.hits = new Map();      // rate limits: key -> [timestamps]
@@ -1560,6 +1580,7 @@ export class LumenChat extends DurableObject {
     const tags = this.mentionsIn(user, content);
     this.sql.exec('UPDATE messages SET content = ?, edited = ?, mentions = ?, everyone = ? WHERE id = ?',
       content, Date.now(), JSON.stringify(tags.mentions), tags.everyone ? 1 : 0, msg.id);
+    this.indexMentions(msg.id);
     const message = this.messageRow(msg.id);
     this.broadcast(msg.channel, { event: 'UPDATE', new: message });
     this.pingMentions({ ...msg, reply_to: null });   // the people it mentioned before
@@ -1618,11 +1639,13 @@ export class LumenChat extends DurableObject {
       JSON.stringify(tags.mentions), tags.everyone ? 1 : 0
     ).toArray()[0];
     for (const f of files) this.sql.exec('UPDATE uploads SET message_id = ? WHERE key = ?', saved.id, f.key);
+    this.indexMentions(saved.id, true);
     // Keep each room to its latest KEEP_PER_ROOM messages (and their files).
     if (saved.id % 50 === 0) {
       const cut = 'channel = ? AND id <= (SELECT id FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1 OFFSET ?)';
       this.dropMessageFiles(cut, room.id, room.id, KEEP_PER_ROOM);
       this.sql.exec('DELETE FROM messages WHERE ' + cut, room.id, room.id, KEEP_PER_ROOM);
+      this.sql.exec('DELETE FROM mention_index WHERE created < ?', Date.now() - 31 * DAY_MS);
     }
     const message = this.messageRow(saved.id) || row({ ...saved, avatar: user.avatar });
     this.broadcast(room.id, { event: 'INSERT', new: message });
@@ -1636,13 +1659,18 @@ export class LumenChat extends DurableObject {
   mentionCounts(user) {
     const me = this.sql.exec('SELECT created, mentions_read FROM users WHERE id = ?', user.id).toArray()[0];
     const since = Math.max(me ? me.created : 0, me ? me.mentions_read : 0, Date.now() - 30 * DAY_MS);
+    // Your rows in mention_index (messages still there) and the recent @everyone messages: never every message.
     const rows = this.sql.exec(
-      `SELECT m.channel, COUNT(*) AS n, MIN(m.id) AS first FROM messages m
-       LEFT JOIN mention_reads r ON r.user_id = ? AND r.channel = m.channel
-       WHERE m.created > ? AND m.created > COALESCE(r.at, 0) AND m.user_id != ? AND m.type = 'text' AND m.channel NOT LIKE 'dm!_%' ESCAPE '!'
-         AND (m.everyone = 1 OR m.mentions LIKE ? OR m.reply_to IN (SELECT id FROM messages WHERE user_id = ? AND created > ?))
-       GROUP BY m.channel`,
-      user.id, since, user.id, '%"id":"' + user.id + '"%', user.id, since - 30 * DAY_MS
+      `SELECT t.channel, COUNT(*) AS n, MIN(t.id) AS first FROM (
+         SELECT m.id, m.channel, m.created FROM mention_index x JOIN messages m ON m.id = x.message_id
+           WHERE x.user_id = ? AND x.created > ?
+         UNION
+         SELECT m.id, m.channel, m.created FROM messages m INDEXED BY messages_everyone
+           WHERE m.everyone = 1 AND m.created > ? AND m.user_id != ? AND m.type = 'text'
+       ) t LEFT JOIN mention_reads r ON r.user_id = ? AND r.channel = t.channel
+       WHERE t.created > COALESCE(r.at, 0) AND t.channel NOT LIKE 'dm!_%' ESCAPE '!'
+       GROUP BY t.channel`,
+      user.id, since, since, user.id, user.id
     ).toArray();
     const out = { total: 0, servers: {}, channels: {}, first: null };
     for (const r of rows) {
@@ -1673,6 +1701,26 @@ export class LumenChat extends DurableObject {
   }
 
   // A message mentions or replies to people (or @everyone): their open pages refresh their mention counts.
+  // The people a message mentions or replies to (not its author).
+  mentionTargets(msg) {
+    let ids = [];
+    try { ids = JSON.parse(msg.mentions || '[]').map(m => m && m.id); } catch (e) {}
+    if (msg.reply_to) {
+      const to = this.sql.exec('SELECT user_id FROM messages WHERE id = ?', msg.reply_to).toArray()[0];
+      if (to) ids.push(to.user_id);
+    }
+    return [...new Set(ids)].filter(id => typeof id === 'string' && id && id !== msg.user_id);
+  }
+  // mention_index rows for one message, made again from the message (fresh: a new message, which has none yet).
+  indexMentions(id, fresh) {
+    if (!fresh) this.sql.exec('DELETE FROM mention_index WHERE message_id = ?', id);
+    const m = this.sql.exec('SELECT id, channel, user_id, type, created, mentions, reply_to FROM messages WHERE id = ?', id).toArray()[0];
+    if (!m || m.type !== 'text' || m.channel.startsWith('dm_') || m.channel === FRIEND_BUS) return;
+    for (const uid of this.mentionTargets(m)) {
+      this.sql.exec('INSERT OR IGNORE INTO mention_index (user_id, message_id, channel, created) VALUES (?, ?, ?, ?)', uid, m.id, m.channel, m.created);
+    }
+  }
+
   pingMentions(msg) {
     if (!msg || msg.type !== 'text' || DM_RE.test(msg.channel)) return;
     const live = JSON.stringify({ event: 'MENTIONS', channel: msg.channel });
@@ -1680,13 +1728,7 @@ export class LumenChat extends DurableObject {
       for (const ws of this.ctx.getWebSockets()) { const a = att(ws); if (a.user && !a.call && a.user !== msg.user_id) { try { ws.send(live); } catch (e) {} } }
       return;
     }
-    let ids = [];
-    try { ids = JSON.parse(msg.mentions || '[]').map(m => m && m.id); } catch (e) {}
-    if (msg.reply_to) {
-      const to = this.sql.exec('SELECT user_id FROM messages WHERE id = ?', msg.reply_to).toArray()[0];
-      if (to) ids.push(to.user_id);
-    }
-    for (const id of new Set(ids)) if (id && id !== msg.user_id) this.toUser(id, live);
+    for (const id of this.mentionTargets(msg)) this.toUser(id, live);
   }
 
   // A new message (or call) for the notify sockets (see the ticket): only people who can open the room, never the sender.

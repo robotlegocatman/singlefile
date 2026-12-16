@@ -168,8 +168,10 @@ export async function handleSync(obj, request, url) {
     return row.profile;
   };
   const createdOf = profile => (sql.exec('SELECT created FROM sync_profiles WHERE profile = ?', profile).toArray()[0] || { created: now }).created;
+  // Clearing out copies no link has opened for IDLE_MS reads every saved setting, so at most once a day.
   const tidy = () => {
-    if (Math.random() > 0.02) return;
+    if (Math.random() > 0.02 || now - (obj.syncTidied || 0) < 24 * 3600 * 1000) return;
+    obj.syncTidied = now;
     sql.exec('DELETE FROM sync_tickets WHERE expires < ?', now);
     sql.exec('DELETE FROM sync_ids WHERE touched < ?', now - IDLE_MS);
     sql.exec('DELETE FROM sync_kv WHERE profile NOT IN (SELECT profile FROM sync_ids)');
