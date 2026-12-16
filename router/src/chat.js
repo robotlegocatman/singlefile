@@ -33,6 +33,12 @@
  *   POST /~chat/ticket   {channel}              -> {ticket}: lets one WebSocket join the room within 30 s
  *   GET  /~chat/ws?ticket=<ticket>              WebSocket: {event:"INSERT", new} / {event:"DELETE", old:{id}} /
  *                                               {event:"SERVER"} (channels or roles changed) / {event:"SIGNED_OUT"}
+ *   POST /~chat/ticket   {notify: "all"|"mentions"}  -> {ticket} for a notify socket: each signed-in Lumen page keeps one,
+ *                                               so messages can pop up while you're browsing or playing. It gets
+ *                                               {event:"NOTIFY", message, where:{channel, name, server}, direct} for new
+ *                                               messages (and calls) in rooms you can open, from other people: DMs,
+ *                                               mentions, replies to you and @everyone (direct: true) always, the rest
+ *                                               only with "all". {event:"NOTIFY_END", party_id}: a call ended.
  * Moderation                                     user = username or id
  *   POST /~chat/mod/timeout {user, minutes, reason}   timeout_members; minutes 0 lifts it
  *   POST /~chat/mod/ban     {user, reason, purge}     ban_members; purge also deletes all their messages
@@ -268,6 +274,8 @@ export function chat(request, env) {
 
 const room = env => env.CHAT.get(env.CHAT.idFromName('lumen'));
 const ONLINE_MAX = 5000; // open home pages counted at once; more are turned away
+// Notify sockets (one per signed-in Lumen page).
+const NOTIFY_MAX = 12000;
 
 // The visitor's address for per-address limits (sign-ups, logins), as x-lumen-ip. A mirror (mirror/deno) answers
 // from its own address, so it passes the visitor's on, signed with the MIRROR_KEY secret; anyone else's claim is dropped.
@@ -1613,6 +1621,7 @@ export class LumenChat extends DurableObject {
     const message = this.messageRow(saved.id) || row({ ...saved, avatar: user.avatar });
     this.broadcast(room.id, { event: 'INSERT', new: message });
     this.pingMentions(saved);
+    if (room.id !== FRIEND_BUS) this.notifyMessage(saved, message, room);
     return json({ message });
   }
 
@@ -1672,6 +1681,42 @@ export class LumenChat extends DurableObject {
       if (to) ids.push(to.user_id);
     }
     for (const id of new Set(ids)) if (id && id !== msg.user_id) this.toUser(id, live);
+  }
+
+  // A new message (or call) for the notify sockets (see the ticket): only people who can open the room, never the sender.
+  // DMs, mentions of you, replies to you and @everyone are "direct" and go to everyone's; the rest only to "all".
+  notifyMessage(saved, message, room) {
+    const socks = this.ctx.getWebSockets('notify');
+    if (!socks.length) return;
+    const dm = DM_RE.exec(room.id);
+    const where = { channel: room.id, name: room.name || null, server: null };
+    let who = null;   // who may open it; null: an official channel, decided by rank
+    if (dm) who = new Set([dm[1], dm[2]]);
+    else if (room.server) {
+      const srv = this.csRow(room.server);
+      if (srv) where.server = { id: srv.id, name: srv.name, icon: srv.icon || '' };
+      who = new Set(this.sql.exec('SELECT user_id FROM cserver_members WHERE server_id = ?', room.server).toArray().map(r => r.user_id));
+    }
+    const tagged = new Set();
+    if (saved.type === 'text') {
+      try { for (const m of JSON.parse(saved.mentions || '[]')) if (m && m.id) tagged.add(m.id); } catch (e) {}
+      if (message.reply && message.reply.user_id) tagged.add(message.reply.user_id);
+    }
+    const roles = !who && room.viewRank > 0 ? this.roles() : null;
+    const out = {};
+    for (const ws of socks) {
+      const a = att(ws);
+      if (!a.user || a.user === saved.user_id || (who && !who.has(a.user))) continue;
+      const direct = !!dm || (saved.type === 'text' && (!!saved.everyone || tagged.has(a.user)));
+      if (!direct && a.notify !== 'all') continue;
+      if (roles) {   // a channel only some roles can see: check their role as it is now
+        const u = this.sql.exec('SELECT role, banned FROM users WHERE id = ?', a.user).toArray()[0];
+        if (!u || u.banned || this.roleOf(u.role, roles).rank < room.viewRank) continue;
+      }
+      const k = direct ? 'd' : 'n';
+      if (!out[k]) out[k] = JSON.stringify({ event: 'NOTIFY', message, where, direct });
+      try { ws.send(out[k]); } catch (e) {}
+    }
   }
 
   toUser(userId, payload) {
@@ -1968,7 +2013,9 @@ export class LumenChat extends DurableObject {
   // WebSockets can't send an Authorization header, so the page first asks for a one-time ticket.
   ticket(user, body) {
     let entry;
-    if (body.call) {
+    if (body.notify) {
+      entry = { user: user.id, notify: body.notify === 'all' ? 'all' : 'mentions' };
+    } else if (body.call) {
       const party = this.sql.exec("SELECT channel, user_id, type FROM messages WHERE party_id = ?", String(body.call)).toArray()[0];
       if (!party || party.type !== 'party') return fail('This call has ended.', 410);
       if (!this.room(user, party.channel)) return fail('You can’t join that call.', 403);
@@ -1993,6 +2040,12 @@ export class LumenChat extends DurableObject {
     if (!t || t.until < Date.now()) return fail('Ticket expired. Reconnect.', 401);
     const pair = new WebSocketPair();
     if (t.call) return this.joinCall(pair, t);
+    if (t.notify) {
+      if (this.ctx.getWebSockets('notify').length >= NOTIFY_MAX) return fail('Busy.', 503);
+      this.ctx.acceptWebSocket(pair[1], ['notify']);
+      pair[1].serializeAttachment({ user: t.user, notify: t.notify });
+      return new Response(null, { status: 101, webSocket: pair[0] });
+    }
     this.ctx.acceptWebSocket(pair[1], [t.channel, 'u:' + t.user]);   // 'u:<id>': mention updates reach any room you have open
     pair[1].serializeAttachment({ user: t.user, channel: t.channel });
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -2084,7 +2137,11 @@ export class LumenChat extends DurableObject {
 
   endCall(call) {
     const r = this.sql.exec("UPDATE messages SET type = 'party_ended' WHERE party_id = ? AND type = 'party' RETURNING *", call).toArray()[0];
-    if (r) this.broadcast(r.channel, { event: 'UPDATE', new: this.messageRow(r.id) || row(r) });
+    if (r) {
+      this.broadcast(r.channel, { event: 'UPDATE', new: this.messageRow(r.id) || row(r) });
+      const ended = JSON.stringify({ event: 'NOTIFY_END', party_id: call });   // ringing notifications go away
+      for (const w of this.ctx.getWebSockets('notify')) { try { w.send(ended); } catch (e) {} }
+    }
     for (const w of this.ctx.getWebSockets('call:' + call)) {
       const a = att(w);
       if (a.left) continue;
