@@ -41,6 +41,12 @@
  *                                               messages (and calls) in rooms you can open, from other people: DMs,
  *                                               mentions, replies to you and @everyone (direct: true) always, the rest
  *                                               only with "all". {event:"NOTIFY_END", party_id}: a call ended.
+ *   GET  /~chat/push/key                        -> {key}: the public key browsers subscribe to Web Push with (push.js)
+ *   POST /~chat/push/subscribe {subscription, dev, mode, calls}   this browser gets the same notifications as a
+ *                                               notify socket, as Web Push, while none of your Lumen pages is open.
+ *                                               dev: the browser's id (one subscription per browser and account).
+ *                                               Tied to this sign-in: signing out ends it.
+ *   POST /~chat/push/unsubscribe {endpoint}
  * Moderation                                     user = username or id
  *   POST /~chat/mod/timeout {user, minutes, reason}   timeout_members; minutes 0 lifts it
  *   POST /~chat/mod/ban     {user, reason, purge}     ban_members; purge also deletes all their messages
@@ -140,6 +146,7 @@ import { insights, r2Storage } from './insights.js';
 import { analytics } from './analytics.js';
 import { cloudFrontVisitor } from './links.js';
 import { relayVisitor } from './relay.js';
+import { vapidKeys, validSubscription, sendPush } from './push.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
@@ -443,6 +450,13 @@ export class LumenChat extends DurableObject {
       CREATE INDEX IF NOT EXISTS mention_index_by_created ON mention_index (created);
       CREATE INDEX IF NOT EXISTS messages_everyone ON messages (created) WHERE everyone = 1;
     `);
+    // Web Push subscriptions (push.js): one per browser (dev) and account, tied to the sign-in that made it.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL,
+        dev TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, mode TEXT NOT NULL, calls INTEGER NOT NULL, updated INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS push_subs_by_user ON push_subs (user_id);
+      CREATE INDEX IF NOT EXISTS push_subs_all ON push_subs (mode) WHERE mode = 'all';
+    `);
     // One time: fill mention_index from the last 31 days of messages (counts only look back 30).
     this.ctx.storage.transactionSync(() => {
       if (!this.once('mention-index')) return;
@@ -566,7 +580,9 @@ export class LumenChat extends DurableObject {
       this.dress(user);
 
       if (POST && route === 'logout') {
-        this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', await sha256(this.bearer(request)));
+        const hash = await sha256(this.bearer(request));
+        this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', hash);
+        this.sql.exec('DELETE FROM push_subs WHERE token_hash = ?', hash);
         return json({ ok: true });
       }
       if (POST && route === 'delete-account') return await this.deleteAccount(user, await this.body(request));
@@ -586,6 +602,9 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'messages/react') return this.react(user, await this.body(request));
       if (GET && route === 'mentions') return json(this.mentionCounts(user));
       if (POST && route === 'mentions/read') return this.readMentions(user, await this.body(request));
+      if (GET && route === 'push/key') return json({ key: (await vapidKeys(this.sql)).pub });
+      if (POST && route === 'push/subscribe') return await this.pushSubscribe(user, request, await this.body(request));
+      if (POST && route === 'push/unsubscribe') return this.pushUnsubscribe(user, await this.body(request));
       if (GET && route === 'friends') return json(this.friendLists(user.id));
       if (POST && route.startsWith('friends/')) return this.friendAction(user, route.slice(8), await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
@@ -1207,7 +1226,7 @@ export class LumenChat extends DurableObject {
     for (const s of this.sql.exec('SELECT id FROM cservers WHERE owner_id = ?', user.id).toArray()) this.csDestroy(s.id);
     for (const m of this.sql.exec('SELECT server_id FROM cserver_members WHERE user_id = ?', user.id).toArray()) this.csRemoveMember(m.server_id, user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
-    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
+    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs', 'push_subs']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
       UNION SELECT to_id FROM friend_requests WHERE from_id = ? UNION SELECT from_id FROM friend_requests WHERE to_id = ?`,
       user.id, user.id, user.id, user.id).toArray().map(r => r.id);
@@ -1733,10 +1752,12 @@ export class LumenChat extends DurableObject {
 
   // A new message (or call) for the notify sockets (see the ticket): only people who can open the room, never the sender.
   // DMs, mentions of you, replies to you and @everyone are "direct" and go to everyone's; the rest only to "all".
+  // People who have no Lumen page open get the same as Web Push (pushMessage), if they turned that on.
   notifyMessage(saved, message, room) {
     const socks = this.ctx.getWebSockets('notify');
-    if (!socks.length) return;
     const dm = DM_RE.exec(room.id);
+    const pushes = this.pushCandidates(saved, dm, message);
+    if (!socks.length && !pushes.length) return;
     const where = { channel: room.id, name: room.name || null, server: null };
     let who = null;   // who may open it; null: an official channel, decided by rank
     if (dm) who = new Set([dm[1], dm[2]]);
@@ -1751,20 +1772,110 @@ export class LumenChat extends DurableObject {
       if (message.reply && message.reply.user_id) tagged.add(message.reply.user_id);
     }
     const roles = !who && room.viewRank > 0 ? this.roles() : null;
+    const seen = new Map();
+    const canSee = id => {   // may open the room; in a channel only some roles can see, by their role as it is now
+      if (who && !who.has(id)) return false;
+      if (!roles) return true;
+      if (!seen.has(id)) {
+        const u = this.sql.exec('SELECT role, banned FROM users WHERE id = ?', id).toArray()[0];
+        seen.set(id, !!u && !u.banned && this.roleOf(u.role, roles).rank >= room.viewRank);
+      }
+      return seen.get(id);
+    };
+    const isDirect = id => !!dm || (saved.type === 'text' && (!!saved.everyone || tagged.has(id)));
     const out = {};
     for (const ws of socks) {
       const a = att(ws);
-      if (!a.user || a.user === saved.user_id || (who && !who.has(a.user))) continue;
-      const direct = !!dm || (saved.type === 'text' && (!!saved.everyone || tagged.has(a.user)));
+      if (!a.user || a.user === saved.user_id) continue;
+      const direct = isDirect(a.user);
       if (!direct && a.notify !== 'all') continue;
-      if (roles) {   // a channel only some roles can see: check their role as it is now
-        const u = this.sql.exec('SELECT role, banned FROM users WHERE id = ?', a.user).toArray()[0];
-        if (!u || u.banned || this.roleOf(u.role, roles).rank < room.viewRank) continue;
-      }
+      if (!canSee(a.user)) continue;
       const k = direct ? 'd' : 'n';
       if (!out[k]) out[k] = JSON.stringify({ event: 'NOTIFY', message, where, direct });
       try { ws.send(out[k]); } catch (e) {}
     }
+    if (pushes.length) {
+      const open = new Set(socks.map(w => att(w).user));   // a Lumen page open anywhere shows it itself
+      this.pushMessage(saved, message, where, !!dm, pushes.filter(p => !open.has(p.user_id) && canSee(p.user_id)), isDirect);
+    }
+  }
+
+  // Web Push subscriptions that might want this message (pushMessage decides): the other person in a DM; in a room,
+  // the people it mentions or replies to, everyone's for @everyone, and those set to "all". Only live sign-ins.
+  pushCandidates(saved, dm, message) {
+    if (saved.type !== 'text' && saved.type !== 'party') return [];
+    const pick = 'SELECT s.endpoint, s.user_id, s.p256dh, s.auth, s.mode, s.calls FROM push_subs s JOIN sessions t ON t.token_hash = s.token_hash';
+    let rows;
+    if (dm) rows = this.sql.exec(pick + ' WHERE s.user_id = ?', dm[1] === saved.user_id ? dm[2] : dm[1]).toArray();
+    else if (saved.type === 'text' && saved.everyone) rows = this.sql.exec(pick + ' LIMIT 500').toArray();
+    else {
+      rows = this.sql.exec(pick + " WHERE s.mode = 'all'").toArray();
+      if (saved.type === 'text') {
+        const ids = [];
+        try { for (const m of JSON.parse(saved.mentions || '[]')) if (m && m.id) ids.push(m.id); } catch (e) {}
+        if (message.reply && message.reply.user_id) ids.push(message.reply.user_id);
+        const have = new Set(rows.map(r => r.endpoint));
+        for (const id of [...new Set(ids)].slice(0, 20)) {
+          for (const r of this.sql.exec(pick + ' WHERE s.user_id = ?', id).toArray()) if (!have.has(r.endpoint)) rows.push(r);
+        }
+      }
+    }
+    return rows.filter(r => r.user_id !== saved.user_id);
+  }
+
+  // Send it to each browser that wants it (by its settings, as Lumen's own popups decide), at most 40 at a time
+  // (the free plan allows 50 outside calls per request), people it's for first. Gone subscriptions are removed.
+  pushMessage(saved, message, where, dm, subs, isDirect) {
+    const call = saved.type === 'party';
+    const list = subs.filter(s => call ? !!s.calls && (dm || s.mode === 'all') : s.mode !== 'off' && (s.mode === 'all' || isDirect(s.user_id)))
+      .sort((a, b) => isDirect(b.user_id) - isDirect(a.user_id)).slice(0, 40);
+    if (!list.length) return;
+    const name = message.display_name || message.username || 'Someone';
+    const place = dm ? '' : '#' + (where.name || 'chat') + ' · ' + (where.server ? where.server.name : 'Lumen');
+    let body = String(message.content || '').replace(/\s+/g, ' ').trim();
+    const files = Array.isArray(message.attachments) ? message.attachments.length : 0;
+    if (files) body += (body ? '  ' : '') + '📎 ' + (files === 1 ? 'Sent a file' : 'Sent ' + files + ' files');
+    if (body.length > 180) body = body.slice(0, 177) + '…';
+    const pic = typeof message.avatar === 'string' && message.avatar.length < 400 && /^(https:\/\/|\/)/.test(message.avatar) ? message.avatar : '';
+    const data = {
+      t: call ? name + (dm ? ' is calling you' : ' started a call') : name + (dm ? '' : ' · ' + place),
+      b: call ? (dm ? '' : place + '\n') + 'Open Lumen to join with video or voice only.' : body,
+      i: pic,
+      g: call ? 'lumen-call-' + (saved.party_id || '') : 'lumen-msg-' + where.channel,
+      o: { w: where, r: { user_id: message.user_id, username: message.username, display_name: message.display_name || null, avatar: pic || null } }
+    };
+    this.ctx.waitUntil((async () => {
+      const keys = await vapidKeys(this.sql);
+      const gone = [];
+      await Promise.all(list.map(async s => {
+        const status = await sendPush(keys, s, data, { ttl: call ? 60 : 3600, urgency: dm || call || isDirect(s.user_id) ? 'high' : 'normal' });
+        if (status === 404 || status === 410) gone.push(s.endpoint);
+      }));
+      for (const e of gone) this.sql.exec('DELETE FROM push_subs WHERE endpoint = ?', e);
+    })());
+  }
+
+  // This browser's Web Push subscription and its notification settings (Settings > Chat). Turning it on again
+  // (another domain of ours, or after signing in again) replaces this browser's old one for this account.
+  async pushSubscribe(user, request, body) {
+    const sub = validSubscription(body.subscription);
+    if (!sub) return fail('That push subscription can’t be used.');
+    const dev = /^[\w-]{8,64}$/.test(body.dev || '') ? body.dev : sub.endpoint.slice(-64);
+    const mode = ['all', 'mentions', 'off'].includes(body.mode) ? body.mode : 'mentions';
+    const now = Date.now();
+    this.sql.exec('DELETE FROM push_subs WHERE user_id = ? AND dev = ? AND endpoint != ?', user.id, dev, sub.endpoint);
+    this.sql.exec(`INSERT INTO push_subs (endpoint, user_id, token_hash, dev, p256dh, auth, mode, calls, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, token_hash = excluded.token_hash, dev = excluded.dev,
+        p256dh = excluded.p256dh, auth = excluded.auth, mode = excluded.mode, calls = excluded.calls, updated = excluded.updated`,
+      sub.endpoint, user.id, await sha256(this.bearer(request)), dev, sub.p256dh, sub.auth, mode, body.calls === false ? 0 : 1, now);
+    // at most 10 browsers per account: the ones not turned on for longest go
+    this.sql.exec('DELETE FROM push_subs WHERE user_id = ? AND endpoint NOT IN (SELECT endpoint FROM push_subs WHERE user_id = ? ORDER BY updated DESC LIMIT 10)', user.id, user.id);
+    return json({ ok: true });
+  }
+
+  pushUnsubscribe(user, body) {
+    this.sql.exec('DELETE FROM push_subs WHERE user_id = ? AND endpoint = ?', user.id, String(body.endpoint || ''));
+    return json({ ok: true });
   }
 
   toUser(userId, payload) {
