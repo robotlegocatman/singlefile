@@ -16,6 +16,8 @@ export default defineConfig({
     name: "fancy-unit-4afd",
     entrypoint: "./src/index.js",
     compatibilityDate: "2026-12-01",
+    // The landing page (../landing, see vite.config.js) at /, without running the Worker; any other path runs it.
+    assets: { htmlHandling: "auto-trailing-slash", notFoundHandling: "none" },
     exports: {
       LumenChat: exports.durableObject({ storage: "sqlite" }),
     },

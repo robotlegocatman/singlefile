@@ -3,7 +3,8 @@
  * (wildcard routes; existing moderncentral.net subdomains are excluded routes) and on trymy.poop.skin (custom domain).
  *
  *   http://...   -> the same address on https:// (service workers, which Lumen needs, are off on http:// pages)
- *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
+ *   /            -> the landing page, landing/index.html, served by Cloudflare as this Worker's static asset (see
+ *                   vite.config.js) without running it; landing() below, read from GitHub, only if that ever misses
  *   /~build      -> the latest GitHub commit of Lumen (the landing card's corner)
  *   /~ip         -> the address this visitor is counted as, and where it came from (links.js)
  *   /~relay/allow -> the IPv4 relay's "may I get a certificate for this domain?" check (relay.js)
