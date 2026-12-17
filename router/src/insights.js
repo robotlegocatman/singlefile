@@ -90,6 +90,39 @@ export async function r2Storage(env) {
   } catch (e) { return null; }
 }
 
+// Workers AI neurons used per day (UTC) for the whole account, for Lumen AI's part of the insights page (ai.js).
+// The free plan gives 10,000 a day. null when it can't be read.
+const AI_QUERY = `query($a:String!,$from:Time!,$to:Time!){viewer{accounts(filter:{accountTag:$a}){
+  aiInferenceAdaptiveGroups(limit:100, filter:{datetime_geq:$from, datetime_leq:$to}){count sum{totalNeurons} dimensions{date}}
+}}}`;
+let keptAi = null; // { at, data }
+
+export async function aiNeurons(env) {
+  if (!env.CF_ANALYTICS_TOKEN) return null;
+  if (keptAi && Date.now() - keptAi.at < 5 * 60000) return keptAi.data;
+  const now = Date.now(), from = Math.floor(now / 86400e3) * 86400e3 - 13 * 86400e3;
+  try {
+    const res = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + env.CF_ANALYTICS_TOKEN, 'content-type': 'application/json' },
+      body: JSON.stringify({ query: AI_QUERY, variables: { a: ACCOUNT, from: new Date(from).toISOString(), to: new Date(now).toISOString() } })
+    });
+    const out = await res.json().catch(() => null);
+    const acct = out && out.data && out.data.viewer.accounts[0];
+    if (!res.ok || !acct) return null;
+    const byDay = {};
+    for (const g of acct.aiInferenceAdaptiveGroups) {
+      const d = byDay[g.dimensions.date] || (byDay[g.dimensions.date] = { neurons: 0, requests: 0 });
+      d.neurons += g.sum.totalNeurons; d.requests += g.count;
+    }
+    const today = new Date(now).toISOString().slice(0, 10);
+    const data = { today: Math.round((byDay[today] || { neurons: 0 }).neurons), free: 10000,
+      days: Object.entries(byDay).map(([day, d]) => ({ day, neurons: Math.round(d.neurons), requests: d.requests })) };
+    keptAi = { at: Date.now(), data };
+    return data;
+  } catch (e) { return null; }
+}
+
 let kept = null; // { at, data }
 
 export async function insights(env) {

@@ -47,6 +47,8 @@
  *                                               dev: the browser's id (one subscription per browser and account).
  *                                               Tied to this sign-in: signing out ends it.
  *   POST /~chat/push/unsubscribe {endpoint}
+ *   GET  /~chat/ai                              -> {used, limit, left, resetAt}: Lumen AI answers today (limit 0: none)
+ *   POST /~chat/ai {messages}                   -> Lumen AI's answer, streamed (the Worker answers this: ai.js)
  * Moderation                                     user = username or id
  *   POST /~chat/mod/timeout {user, minutes, reason}   timeout_members; minutes 0 lifts it
  *   POST /~chat/mod/ban     {user, reason, purge}     ban_members; purge also deletes all their messages
@@ -71,6 +73,8 @@
  *                                                source, cap, freeLimit}}: custom servers and the file bucket's size (owner
  *                                                and Admin role). files comes from Cloudflare's R2 numbers (source
  *                                                "cloudflare", via CF_ANALYTICS_TOKEN), or else this server's own count ("tracked").
+ *                                                ai: Lumen AI answers and people per day (14 days), today's busiest
+ *                                                accounts, and the account's Workers AI neurons (insights.js aiNeurons).
  *   GET  /~chat/promo/list                       -> {codes:[{code, lux, items, msg, max_uses, uses, starts, expires, created}],
  *                                                items:[{id, category}]} (items a code can give)
  *   POST /~chat/promo/add {code, lux, items?, uses?, starts?, expires?, msg?}   live at once (uses 0 = unlimited,
@@ -142,11 +146,12 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { handleSync } from './sync.js';
-import { insights, r2Storage } from './insights.js';
+import { insights, r2Storage, aiNeurons } from './insights.js';
 import { analytics } from './analytics.js';
 import { cloudFrontVisitor } from './links.js';
 import { relayVisitor } from './relay.js';
 import { vapidKeys, validSubscription, sendPush } from './push.js';
+import { askAi, PER_DAY as AI_PER_DAY, PER_MINUTE as AI_PER_MINUTE, MODEL as AI_MODEL, nextReset, today } from './ai.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
@@ -276,6 +281,7 @@ export function chat(request, env) {
   if (request.method === 'POST' && path === 'banner' && Number(request.headers.get('content-length') || 0) > MAX_BANNER) {
     return skipBody(request).then(() => fail('Banners can be at most ' + mb(MAX_BANNER) + '.', 413));
   }
+  if (request.method === 'POST' && path === 'ai') return askAi(request, env, room(env)); // Lumen AI (ai.js)
   if (path.startsWith('_')) return fail('Not found', 404); // the Worker's own calls to the Durable Object
   if (path === 'online') return env.CHAT.get(env.CHAT.idFromName('online')).fetch(request);
   return withVisitorIp(request, env).then(r => room(env).fetch(r));
@@ -457,6 +463,9 @@ export class LumenChat extends DurableObject {
       CREATE INDEX IF NOT EXISTS push_subs_by_user ON push_subs (user_id);
       CREATE INDEX IF NOT EXISTS push_subs_all ON push_subs (mode) WHERE mode = 'all';
     `);
+    // Lumen AI answers per account per day (UTC date), for the daily limit (ai.js) and the insights page. Kept 30 days.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS ai_usage (user_id TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (user_id, day));
+      CREATE INDEX IF NOT EXISTS ai_usage_by_day ON ai_usage (day);`);
     // One time: fill mention_index from the last 31 days of messages (counts only look back 30).
     this.ctx.storage.transactionSync(() => {
       if (!this.once('mention-index')) return;
@@ -551,6 +560,28 @@ export class LumenChat extends DurableObject {
     return json({ prefs, updated });
   }
 
+  // Lumen AI (ai.js): answers used today and how many are left. The owner's account has no limit (limit 0).
+  aiUsage(user) {
+    const day = today();
+    if (this.aiDay !== day) { this.aiDay = day; this.sql.exec('DELETE FROM ai_usage WHERE day < ?', today(Date.now() - 30 * DAY_MS)); }
+    const row = this.sql.exec('SELECT n FROM ai_usage WHERE user_id = ? AND day = ?', user.id, day).toArray()[0];
+    const used = row ? row.n : 0, limit = user.role === 'owner' ? 0 : AI_PER_DAY;
+    return { used, limit, left: limit ? Math.max(0, limit - used) : null, resetAt: nextReset() };
+  }
+  // Called by the Worker before it asks Workers AI: counts the answer, or says why not.
+  aiUse(user) {
+    const u = this.aiUsage(user);
+    if (u.limit && u.left <= 0) return json({ error: 'You’ve used your ' + u.limit + ' Lumen AI answers for today. More at 00:00 UTC.', ...u, limited: true }, 429);
+    if (user.role !== 'owner' && this.limited('ai:' + user.id, AI_PER_MINUTE, 60e3)) return fail('You’re asking too fast. Wait a moment.', 429);
+    this.sql.exec('INSERT INTO ai_usage (user_id, day, n) VALUES (?, ?, 1) ON CONFLICT (user_id, day) DO UPDATE SET n = n + 1', user.id, this.aiDay);
+    return json({ left: u.limit ? u.left - 1 : -1, limit: u.limit });
+  }
+  // The answer failed before it started: it doesn't count.
+  aiRefund(user) {
+    this.sql.exec('UPDATE ai_usage SET n = n - 1 WHERE user_id = ? AND day = ? AND n > 0', user.id, today());
+    return json({ ok: true });
+  }
+
   // At most `max` hits per `ms` for `key`. In memory only: resets if the object sleeps, which is fine.
   limited(key, max, ms) {
     const now = Date.now();
@@ -605,6 +636,9 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'push/key') return json({ key: (await vapidKeys(this.sql)).pub });
       if (POST && route === 'push/subscribe') return await this.pushSubscribe(user, request, await this.body(request));
       if (POST && route === 'push/unsubscribe') return this.pushUnsubscribe(user, await this.body(request));
+      if (GET && route === 'ai') return json(this.aiUsage(user));
+      if (POST && route === '_ai/use') return this.aiUse(user);
+      if (POST && route === '_ai/refund') return this.aiRefund(user);
       if (GET && route === 'friends') return json(this.friendLists(user.id));
       if (POST && route.startsWith('friends/')) return this.friendAction(user, route.slice(8), await this.body(request));
       if (POST && route === 'delete-message') return this.deleteMessage(user, await this.body(request));
@@ -912,7 +946,24 @@ export class LumenChat extends DurableObject {
         week: n('SELECT COUNT(*) AS n FROM cservers WHERE created >= ?', today - 6 * DAY_MS),
         members: n('SELECT COUNT(*) AS n FROM cserver_members')
       },
-      files: { ...files, cap: FILES_CAP, freeLimit: 10 * 1000 ** 3 }
+      files: { ...files, cap: FILES_CAP, freeLimit: 10 * 1000 ** 3 },
+      ai: await this.aiStats()
+    };
+  }
+
+  // Lumen AI for the insights page: answers and people per day (last 14, UTC), today's busiest accounts, and the
+  // account's Workers AI neurons from Cloudflare (null if they can't be read).
+  async aiStats() {
+    const now = Date.now(), days = [];
+    for (let i = 13; i >= 0; i--) days.push(today(now - i * DAY_MS));
+    const counted = {};
+    for (const r of this.sql.exec('SELECT day, SUM(n) AS answers, COUNT(*) AS people FROM ai_usage WHERE day >= ? GROUP BY day', days[0])) counted[r.day] = r;
+    const top = this.sql.exec(`SELECT u.name, a.n FROM ai_usage a JOIN users u ON u.id = a.user_id WHERE a.day = ? ORDER BY a.n DESC LIMIT 8`, days[13]).toArray();
+    return {
+      model: AI_MODEL, perDay: AI_PER_DAY, resetAt: nextReset(now),
+      days: days.map(day => ({ day, answers: counted[day] ? counted[day].answers : 0, people: counted[day] ? counted[day].people : 0 })),
+      top: top.map(r => ({ name: r.name, answers: r.n })),
+      neurons: await aiNeurons(this.env)
     };
   }
 
@@ -1226,7 +1277,7 @@ export class LumenChat extends DurableObject {
     for (const s of this.sql.exec('SELECT id FROM cservers WHERE owner_id = ?', user.id).toArray()) this.csDestroy(s.id);
     for (const m of this.sql.exec('SELECT server_id FROM cserver_members WHERE user_id = ?', user.id).toArray()) this.csRemoveMember(m.server_id, user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
-    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs', 'push_subs']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
+    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs', 'push_subs', 'ai_usage']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
       UNION SELECT to_id FROM friend_requests WHERE from_id = ? UNION SELECT from_id FROM friend_requests WHERE to_id = ?`,
       user.id, user.id, user.id, user.id).toArray().map(r => r.id);
