@@ -22,7 +22,7 @@
 
 import { isCloudFrontLink } from './links.js';
 
-export const SYNC_DOMAINS = ['poop.skin', 'moderncentral.net', 'unitreview.website', 'spellingdrills.site', 'notecardhub.space', 'graphingnotes.online', 'lumenproxy.app', 'lumenproxy.me', 'lumenproxy.tech'];
+export const SYNC_DOMAINS = ['poop.skin', 'moderncentral.net', 'unitreview.website', 'spellingdrills.site', 'notecardhub.space', 'graphingnotes.online', 'lumenproxy.app', 'lumenproxy.me', 'lumenproxy.tech', 'seattleschools.online', 'seattleschools.shop', 'seattleschools.store'];
 const COOKIE = 'lsync';
 const KEY_RE = /^(lumen_|staticProxy_)[\w.\-]{1,80}$/;
 const MAX_VALUE = 1024 * 1024;           // a bigger value (a large wallpaper picture) stays on the link it was set on
