@@ -139,7 +139,8 @@ export async function handleSync(obj, request, url) {
     back.hash = '';
     const next = (p.get('n') || '').split(',').filter(Boolean);
     const tickets = (p.get('t') || '').split(',').filter(Boolean);
-    if (next.length > 6 || tickets.length > 6 || !next.every(hopStop) || !tickets.every(t => /^[\w-]{20,64}$/.test(t))) return reply({ error: 'Bad request.' }, 400);
+    // At most one stop and one ticket per domain of ours (SYNC_DOMAINS): a page on a CloudFront link visits them all.
+    if (next.length > SYNC_DOMAINS.length || tickets.length > SYNC_DOMAINS.length || !next.every(hopStop) || !tickets.every(t => /^[\w-]{20,64}$/.test(t))) return reply({ error: 'Bad request.' }, 400);
     if (sentCookie) {
       const r = sql.exec('SELECT profile FROM sync_ids WHERE id_hash = ?', await sha256(id)).toArray()[0];
       if (r) {
@@ -235,7 +236,7 @@ export async function handleSync(obj, request, url) {
   // On the page's own domain, with tickets from other domains: fold every copy found (this domain's and the
   // tickets') into the oldest, and point all their ids at it. merged: whether anything was folded in.
   if (route === 'link') {
-    const list = (Array.isArray(body.tickets) ? body.tickets : [body.ticket]).slice(0, 8).map(String);
+    const list = (Array.isArray(body.tickets) ? body.tickets : [body.ticket]).slice(0, SYNC_DOMAINS.length).map(String);
     const found = [];
     for (const t of list) {
       const h = await sha256(t);
