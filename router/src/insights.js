@@ -32,7 +32,7 @@ function runsRouter(host) {
   host = host.toLowerCase();
   if (host.endsWith('.poop.skin')) return !/^(www|serve)\.poop\.skin$/.test(host);
   if (host.endsWith('.moderncentral.net')) return !MC_SKIP.has(host.slice(0, -'.moderncentral.net'.length));
-  return /(^|\.)(unitreview\.website|spellingdrills\.site|notecardhub\.space|graphingnotes\.online|lumenproxy\.(app|me|tech))$/.test(host);
+  return /(^|\.)(unitreview\.website|spellingdrills\.site|notecardhub\.space|graphingnotes\.online|lumenproxy\.(app|me|tech)|seattleschools\.(online|shop|store))$/.test(host);
 }
 
 function area(path) {
