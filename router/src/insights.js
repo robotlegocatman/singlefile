@@ -17,6 +17,9 @@ const ZONES = {
   'b68bbee962e4620d6d1e348d46b2de1a': 'spellingdrills.site',
   '69ee79e53e3f5a896e49976f2181d5d6': 'notecardhub.space',
   '4c1cf3ad9463e11daa4c5e7d37e7a52f': 'graphingnotes.online'
+  // Not yet: lumenproxy.app c038f037be99d63d56cb7804c0020a16, lumenproxy.me 167bff87df447a53e0fc73dee07ce3f8,
+  // lumenproxy.tech 419b3f39dd4b914f474476dec527b9a8. Add them once CF_ANALYTICS_TOKEN covers those zones (a token
+  // limited to the zones above would make the whole query fail).
 };
 const DAILY_LIMIT = 100000;
 const ROUTER = 'fancy-unit-4afd';
@@ -29,7 +32,7 @@ function runsRouter(host) {
   host = host.toLowerCase();
   if (host.endsWith('.poop.skin')) return !/^(www|serve)\.poop\.skin$/.test(host);
   if (host.endsWith('.moderncentral.net')) return !MC_SKIP.has(host.slice(0, -'.moderncentral.net'.length));
-  return /(^|\.)(unitreview\.website|spellingdrills\.site|notecardhub\.space|graphingnotes\.online)$/.test(host);
+  return /(^|\.)(unitreview\.website|spellingdrills\.site|notecardhub\.space|graphingnotes\.online|lumenproxy\.(app|me|tech))$/.test(host);
 }
 
 function area(path) {

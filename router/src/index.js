@@ -1,6 +1,6 @@
 /* fancy-unit-4afd: the poop.skin router. It runs on every name under poop.skin, moderncentral.net, unitreview.website,
- * spellingdrills.site, notecardhub.space and graphingnotes.online (wildcard
- * routes; existing moderncentral.net subdomains are excluded routes) and on trymy.poop.skin (custom domain).
+ * spellingdrills.site, notecardhub.space, graphingnotes.online, lumenproxy.app, lumenproxy.me and lumenproxy.tech
+ * (wildcard routes; existing moderncentral.net subdomains are excluded routes) and on trymy.poop.skin (custom domain).
  *
  *   http://...   -> the same address on https:// (service workers, which Lumen needs, are off on http:// pages)
  *   /            -> the landing page (landing/index.html in this repo, read from GitHub)
