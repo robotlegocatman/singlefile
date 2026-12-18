@@ -64,6 +64,14 @@
  *   GET  /~chat/wallet                           -> {wallet}: lux, lastDailyClaim, owned, equipped, redeemed
  *   POST /~chat/wallet/daily                     +DAILY_LUX once every 24 hours
  *   POST /~chat/wallet/redeem {code}             promo codes (promo_codes table), once per account
+ *   POST /~chat/wallet/gift {to, lux, note?, free?}   gives Lux to another account (to = username or id). It comes out
+ *                                                of your balance; the account must be GIFT_MIN_AGE old, and at most
+ *                                                GIFT_PER_DAY Lux goes out per 24 hours (so new accounts can't farm daily
+ *                                                Lux for a main one). Owners have no limits, and with free: true the Lux
+ *                                                comes from nowhere (free gifts are in the mod log). The other person's
+ *                                                open pages get {event:"LUX_GIFT", gift}.
+ *   GET  /~chat/wallet/gifts                     -> {received, sent, limits}: the last 20 each way
+ *   POST /~chat/wallet/gifts/seen                the gifts in your wallet's newGifts have been shown
  *   Promo codes are managed on the page /LumenProxy/codes/ (Lumen repo), by the owner and the Admin role only:
  *   GET  /~chat/insights                         -> request counts for /LumenProxy/insights/ (owner and Admin role;
  *                                                see insights.js; needs the CF_ANALYTICS_TOKEN secret)
@@ -206,6 +214,11 @@ const PBKDF2_ROUNDS = 100000;
 // Lux. Prices and categories must match SHOP_CATALOG in Lumen's page (which has the pictures and names).
 const START_LUX = 100;
 const DAILY_LUX = 100;
+// Lux gifts (wallet/gift). Owners skip these limits.
+const GIFT_MAX = 1000;                 // the most one gift can be
+const GIFT_PER_DAY = 1000;             // the most an account can give away in 24 hours
+const GIFT_MIN_AGE = 3 * 24 * 3600e3;  // how old an account must be to give Lux
+const FREE_GIFT_MAX = 100000;          // the most one free gift (owner only) can be
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SLOTS = ['accessory', 'effect', 'tag', 'color', 'font'];
 const CATALOG = {
@@ -466,6 +479,12 @@ export class LumenChat extends DurableObject {
     // Lumen AI answers per account per day (UTC date), for the daily limit (ai.js) and the insights page. Kept 30 days.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS ai_usage (user_id TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (user_id, day));
       CREATE INDEX IF NOT EXISTS ai_usage_by_day ON ai_usage (day);`);
+    // Lux gifts: who gave how much to whom (free = an owner's gift that came from nowhere). seen = the receiver was shown it.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS lux_gifts (id INTEGER PRIMARY KEY AUTOINCREMENT, from_id TEXT NOT NULL, from_name TEXT NOT NULL,
+        to_id TEXT NOT NULL, to_name TEXT NOT NULL, lux INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', free INTEGER NOT NULL DEFAULT 0,
+        at INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS lux_gifts_to ON lux_gifts (to_id, id);
+      CREATE INDEX IF NOT EXISTS lux_gifts_from ON lux_gifts (from_id, at);`);
     // One time: fill mention_index from the last 31 days of messages (counts only look back 30).
     this.ctx.storage.transactionSync(() => {
       if (!this.once('mention-index')) return;
@@ -668,6 +687,12 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'wallet') return json({ wallet: this.wallet(user.id) });
       if (POST && route === 'wallet/daily') return this.daily(user);
       if (POST && route === 'wallet/redeem') return this.redeem(user, await this.body(request));
+      if (POST && route === 'wallet/gift') return this.gift(user, await this.body(request));
+      if (GET && route === 'wallet/gifts') return json(this.giftLists(user));
+      if (POST && route === 'wallet/gifts/seen') {
+        this.sql.exec('UPDATE lux_gifts SET seen = 1 WHERE to_id = ? AND seen = 0', user.id);
+        return json({ wallet: this.wallet(user.id) });
+      }
       if (GET && route === 'insights/ga') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await analytics(this.env));
@@ -1281,6 +1306,7 @@ export class LumenChat extends DurableObject {
     const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
       UNION SELECT to_id FROM friend_requests WHERE from_id = ? UNION SELECT from_id FROM friend_requests WHERE to_id = ?`,
       user.id, user.id, user.id, user.id).toArray().map(r => r.id);
+    this.sql.exec('DELETE FROM lux_gifts WHERE to_id = ?', user.id);
     this.sql.exec('DELETE FROM friends WHERE a = ? OR b = ?', user.id, user.id);
     this.sql.exec('DELETE FROM friend_requests WHERE from_id = ? OR to_id = ?', user.id, user.id);
     this.ctx.waitUntil(Promise.resolve().then(() => people.forEach(id => this.tellUser(id, { event: 'FRIENDS' }))));
@@ -2101,7 +2127,9 @@ export class LumenChat extends DurableObject {
       dailyAmount: DAILY_LUX,
       owned: this.sql.exec('SELECT item FROM owned WHERE user_id = ?', userId).toArray().map(r => r.item),
       equipped: Object.fromEntries(SLOTS.map(s => [s, equipped[s] || null])),
-      redeemed: this.sql.exec('SELECT code FROM redeemed WHERE user_id = ?', userId).toArray().map(r => r.code)
+      redeemed: this.sql.exec('SELECT code FROM redeemed WHERE user_id = ?', userId).toArray().map(r => r.code),
+      newGifts: this.sql.exec('SELECT id, from_name, lux, note, free, at FROM lux_gifts WHERE to_id = ? AND seen = 0 ORDER BY id DESC LIMIT 10', userId)
+        .toArray().map(g => ({ id: g.id, from: g.from_name, lux: g.lux, note: g.note, free: !!g.free, at: g.at }))
     };
   }
 
@@ -2173,6 +2201,72 @@ export class LumenChat extends DurableObject {
     this.sql.exec('DELETE FROM promo_codes WHERE code = ?', code);
     this.log(actor, 'remove code', code, '');
     return json({ message: 'Removed ' + code + '. It stops working now.', codes: this.promoList() });
+  }
+
+  // Lux gifts ----------------------------------------------------------------------------------------------
+
+  giftLimits(user) {
+    const owner = user.role === 'owner';
+    const sentToday = owner ? 0 : this.sql.exec('SELECT COALESCE(SUM(lux), 0) AS n FROM lux_gifts WHERE from_id = ? AND free = 0 AND at > ?',
+      user.id, Date.now() - DAY_MS).toArray()[0].n;
+    const created = this.sql.exec('SELECT created FROM users WHERE id = ?', user.id).toArray()[0].created;
+    return {
+      owner, free: owner, perGift: owner ? null : GIFT_MAX, perDay: owner ? null : GIFT_PER_DAY, freeMax: owner ? FREE_GIFT_MAX : null,
+      left: owner ? null : Math.max(0, GIFT_PER_DAY - sentToday),
+      canGiftAt: owner ? 0 : created + GIFT_MIN_AGE
+    };
+  }
+
+  giftLists(user) {
+    const shape = g => ({ id: g.id, from: g.from_name, to: g.to_name, lux: g.lux, note: g.note, free: !!g.free, at: g.at });
+    return {
+      received: this.sql.exec('SELECT * FROM lux_gifts WHERE to_id = ? ORDER BY id DESC LIMIT 20', user.id).toArray().map(shape),
+      sent: this.sql.exec('SELECT * FROM lux_gifts WHERE from_id = ? ORDER BY id DESC LIMIT 20', user.id).toArray().map(shape),
+      limits: this.giftLimits(user)
+    };
+  }
+
+  gift(user, body) {
+    const owner = user.role === 'owner';
+    const free = !!body.free;
+    if (free && !owner) return fail('Only the owner can give Lux for free.', 403);
+    if (!owner && this.limited('gift:' + user.id, 10, 600e3)) return fail('That’s a lot of gifts. Wait a few minutes.', 429);
+    const ref = String(body.to || '').trim().replace(/^@/, '');
+    if (!ref) return fail('Who is it for?');
+    const to = IS_ID.test(ref)
+      ? this.sql.exec('SELECT id, name, banned FROM users WHERE id = ?', ref).toArray()[0]
+      : this.sql.exec('SELECT id, name, banned FROM users WHERE name_key = ?', ref.toLowerCase()).toArray()[0];
+    if (!to) return fail('There’s no account called "' + ref + '".', 404);
+    if (to.id === user.id) return fail('You can’t gift Lux to yourself.');
+    if (to.banned) return fail(to.name + ' is banned, so they can’t get gifts.', 403);
+    const lux = Number(body.lux);
+    const max = free ? FREE_GIFT_MAX : owner ? 1e6 : GIFT_MAX;
+    if (!Number.isInteger(lux) || lux < 1 || lux > max) return fail('A gift is a whole number of Lux from 1 to ' + max.toLocaleString('en-US') + '.');
+    const note = String(body.note || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    const limits = this.giftLimits(user);
+    if (!owner) {
+      if (Date.now() < limits.canGiftAt) return fail('New accounts can give Lux 3 days after they’re made. You can from ' + when(limits.canGiftAt) + '.', 403);
+      if (lux > limits.left) return fail(limits.left ? 'You can give ' + limits.left + ' more Lux today (' + GIFT_PER_DAY + ' every 24 hours).' : 'You’ve given ' + GIFT_PER_DAY + ' Lux in the last 24 hours, the most for a day. Try again tomorrow.', 429);
+    }
+    if (!free) {
+      const have = this.sql.exec('SELECT lux FROM users WHERE id = ?', user.id).toArray()[0].lux;
+      if (have < lux) return json({ error: 'You only have ✦ ' + have + ' Lux.', wallet: this.wallet(user.id) }, 402);
+    }
+    const at = Date.now();
+    let id = 0;
+    this.ctx.storage.transactionSync(() => {
+      if (!free) this.sql.exec('UPDATE users SET lux = lux - ? WHERE id = ?', lux, user.id);
+      this.sql.exec('UPDATE users SET lux = lux + ? WHERE id = ?', lux, to.id);
+      id = this.sql.exec('INSERT INTO lux_gifts (from_id, from_name, to_id, to_name, lux, note, free, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        user.id, user.name, to.id, to.name, lux, note, free ? 1 : 0, at).one().id;
+    });
+    if (free) this.log(user, 'gift lux', to.name, lux + ' Lux (free)' + (note ? ': ' + note : ''));
+    // Their open pages: chat rooms (u:<id>) and the notification socket (open while any Lumen page is, if they turned
+    // notifications on). Pages that aren't open show it from wallet.newGifts next time.
+    const live = JSON.stringify({ event: 'LUX_GIFT', gift: { id, from: user.name, lux, note, free, at } });
+    this.toUser(to.id, live);
+    for (const ws of this.ctx.getWebSockets('notify')) { try { if ((ws.deserializeAttachment() || {}).user === to.id) ws.send(live); } catch (e) {} }
+    return json({ message: 'Sent ✦ ' + lux.toLocaleString('en-US') + ' Lux to ' + to.name + (free ? ' (free).' : '.'), wallet: this.wallet(user.id), ...this.giftLists(user) });
   }
 
   buy(user, body) {
