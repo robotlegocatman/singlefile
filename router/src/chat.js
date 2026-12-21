@@ -34,6 +34,8 @@
  *                                                Kept in its own "online" object, apart from the chat. 'ping' -> 'pong'.
  *   POST /~chat/ticket   {channel}              -> {ticket}: lets one WebSocket join the room within 30 s
  *   GET  /~chat/ws?ticket=<ticket>              WebSocket: {event:"INSERT", new} / {event:"DELETE", old:{id}} /
+ *                                               {event:"TYPING", channel, user:{id, name}} (send {type:"typing"}, at most
+ *                                               once every TYPING_EVERY per socket; others in the room get it) /
  *                                               {event:"SERVER"} (channels or roles changed) / {event:"SIGNED_OUT"}
  *   POST /~chat/ticket   {notify: "all"|"mentions"}  -> {ticket} for a notify socket: each signed-in Lumen page keeps one,
  *                                               so messages can pop up while you're browsing or playing. It gets
@@ -62,7 +64,11 @@
  *   POST /~chat/admin/roles    {action: create|update|delete|move, id, name, color, perms, dir}
  * Lux and the shop
  *   GET  /~chat/wallet                           -> {wallet}: lux, lastDailyClaim, owned, equipped, redeemed
- *   POST /~chat/wallet/daily                     +DAILY_LUX once every 24 hours
+ *   POST /~chat/wallet/daily                     +DAILY_LUX once every 24 hours, plus a streak bonus: claiming again within
+ *                                                STREAK_GRACE of the last claim adds a day to your streak (else it starts
+ *                                                over at 1), and each day after the first adds STREAK_STEP Lux, up to
+ *                                                STREAK_MAX_BONUS. The wallet has streak (0 once it has lapsed) and
+ *                                                nextDaily (what the next claim gives). Messages and profiles carry streak.
  *   POST /~chat/wallet/redeem {code}             promo codes (promo_codes table), once per account
  *   POST /~chat/wallet/gift {to, lux, note?, free?}   gives Lux to another account (to = username or id). It comes out
  *                                                of your balance; the account must be GIFT_MIN_AGE old, and at most
@@ -214,6 +220,11 @@ const PBKDF2_ROUNDS = 100000;
 // Lux. Prices and categories must match SHOP_CATALOG in Lumen's page (which has the pictures and names).
 const START_LUX = 100;
 const DAILY_LUX = 100;
+// Daily streaks (wallet/daily): claim again within STREAK_GRACE to keep it going.
+const STREAK_GRACE = 48 * 60 * 60 * 1000;
+const STREAK_STEP = 10;                // extra Lux for each streak day after the first
+const STREAK_MAX_BONUS = 70;           // so a week-long streak gives 170 a day, and it stays there
+const TYPING_EVERY = 2500;             // ms between typing notices from one socket
 // Lux gifts (wallet/gift). Owners skip these limits.
 const GIFT_MAX = 1000;                 // the most one gift can be
 const GIFT_PER_DAY = 1000;             // the most an account can give away in 24 hours
@@ -451,7 +462,7 @@ export class LumenChat extends DurableObject {
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
       avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''", display_name: 'TEXT',
-      mentions_read: 'INTEGER NOT NULL DEFAULT 0'
+      mentions_read: 'INTEGER NOT NULL DEFAULT 0', streak: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER',
@@ -1317,7 +1328,7 @@ export class LumenChat extends DurableObject {
   profile(url) {
     const id = url.searchParams.get('id');
     const name = url.searchParams.get('name');
-    const cols = 'id, name, display_name, role, avatar, banner, banner_color, bio, equipped, created';
+    const cols = 'id, name, display_name, role, avatar, banner, banner_color, bio, equipped, created, streak, last_daily';
     let row;
     if (id) row = this.sql.exec(`SELECT ${cols} FROM users WHERE id = ?`, id).toArray()[0];
     else if (name) row = this.sql.exec(`SELECT ${cols} FROM users WHERE name_key = ?`, name.trim().toLowerCase()).toArray()[0];
@@ -1328,7 +1339,7 @@ export class LumenChat extends DurableObject {
     return json({ profile: {
       id: row.id, username: row.name, displayName: row.display_name || null, role: role.id, roleName: role.name, roleColor: role.color,
       avatar: row.avatar || null, banner: row.banner || null, bannerColor: row.banner_color || null, bio: row.bio || '',
-      cosmetics, joined: row.created
+      cosmetics, joined: row.created, streak: liveStreak(row.streak, row.last_daily)
     } });
   }
 
@@ -2117,14 +2128,18 @@ export class LumenChat extends DurableObject {
   // Lux and the shop -----------------------------------------------------------------------------------------
 
   wallet(userId) {
-    const u = this.sql.exec('SELECT lux, last_daily, equipped FROM users WHERE id = ?', userId).toArray()[0];
+    const u = this.sql.exec('SELECT lux, last_daily, equipped, streak FROM users WHERE id = ?', userId).toArray()[0];
     let equipped = {};
     try { equipped = JSON.parse(u.equipped || '{}'); } catch (e) {}
+    const streak = liveStreak(u.streak, u.last_daily);
     return {
       lux: u.lux,
       lastDailyClaim: u.last_daily,
       nextDailyAt: u.last_daily + DAY_MS,
       dailyAmount: DAILY_LUX,
+      streak,
+      nextDaily: DAILY_LUX + streakBonus(streak + 1),
+      streakGraceUntil: streak ? u.last_daily + STREAK_GRACE : 0,
       owned: this.sql.exec('SELECT item FROM owned WHERE user_id = ?', userId).toArray().map(r => r.item),
       equipped: Object.fromEntries(SLOTS.map(s => [s, equipped[s] || null])),
       redeemed: this.sql.exec('SELECT code FROM redeemed WHERE user_id = ?', userId).toArray().map(r => r.code),
@@ -2134,11 +2149,13 @@ export class LumenChat extends DurableObject {
   }
 
   daily(user) {
-    const u = this.sql.exec('SELECT last_daily FROM users WHERE id = ?', user.id).toArray()[0];
+    const u = this.sql.exec('SELECT last_daily, streak FROM users WHERE id = ?', user.id).toArray()[0];
     const now = Date.now();
     if (now - u.last_daily < DAY_MS) return json({ error: 'Your next daily Lux is ready at ' + when(u.last_daily + DAY_MS) + '.', wallet: this.wallet(user.id) }, 409);
-    this.sql.exec('UPDATE users SET lux = lux + ?, last_daily = ? WHERE id = ?', DAILY_LUX, now, user.id);
-    return json({ message: '+' + DAILY_LUX + ' Lux!', wallet: this.wallet(user.id) });
+    const streak = liveStreak(u.streak, u.last_daily, now) + 1;
+    const lux = DAILY_LUX + streakBonus(streak);
+    this.sql.exec('UPDATE users SET lux = lux + ?, last_daily = ?, streak = ? WHERE id = ?', lux, now, streak, user.id);
+    return json({ message: '+' + lux + ' Lux!' + (streak > 1 ? ' ' + streak + '-day streak.' : ''), lux, streak, wallet: this.wallet(user.id) });
   }
 
   redeem(user, body) {
@@ -2397,9 +2414,10 @@ export class LumenChat extends DurableObject {
     for (const w of this.callSockets(call)) if (att(w).user !== except) { try { w.send(live); } catch (e) {} }
   }
 
-  // Calls only: connection messages for one person, and your mute / camera state for everyone.
+  // Room sockets: typing notices. Calls: connection messages for one person, and your mute / camera state for everyone.
   webSocketMessage(ws, data) {
     const me = att(ws);
+    if (!me.call && me.channel && me.user && data === '{"type":"typing"}') return this.typing(ws, me);
     if (!me.call || me.replaced || me.left || typeof data !== 'string' || data.length > 60000) return;
     let msg;
     try { msg = JSON.parse(data); } catch (e) { return; }
@@ -2413,6 +2431,22 @@ export class LumenChat extends DurableObject {
     } else if (msg.type === 'leave') {
       this.callLeft(ws, me);
       try { ws.close(1000, 'left'); } catch (e) {}
+    }
+  }
+
+  // "Someone is typing": to everyone else with this room open (each person's own other tabs too are left out).
+  typing(ws, me) {
+    const now = Date.now();
+    if (me.gone || now - (me.typed || 0) < TYPING_EVERY) return;
+    me.typed = now;
+    try { ws.serializeAttachment(me); } catch (e) {}
+    const u = this.sql.exec('SELECT name, display_name, banned, timeout_until FROM users WHERE id = ?', me.user).toArray()[0];
+    if (!u || u.banned || u.timeout_until > now) return;
+    const live = JSON.stringify({ event: 'TYPING', channel: me.channel, user: { id: me.user, name: u.display_name || u.name } });
+    for (const w of this.ctx.getWebSockets(me.channel)) {
+      const a = att(w);
+      if (a.user === me.user || a.call || a.gone) continue;
+      try { w.send(live); } catch (e) {}
     }
   }
 
@@ -2457,6 +2491,7 @@ export class LumenChat extends DurableObject {
 
 // Messages joined with their sender (current picture, cosmetics and role) and the message they reply to.
 const MESSAGE_COLS = `m.*, u.avatar AS avatar, u.display_name AS display_name, u.equipped AS live_cosmetics, u.role AS live_role,
+  u.streak AS u_streak, u.last_daily AS u_last_daily,
   rp.id AS reply_id, rp.user_id AS reply_user_id, rp.username AS reply_username, rp.content AS reply_content,
   rp.type AS reply_type, rp.attachments AS reply_attachments, ru.avatar AS reply_avatar, ru.display_name AS reply_display_name`;
 const MESSAGE_FROM = `FROM messages m LEFT JOIN users u ON u.id = m.user_id
@@ -2482,9 +2517,15 @@ function row(r) {
     id: r.id, channel: r.channel, user_id: r.user_id, username: r.username, display_name: r.display_name || null, content: r.content,
     type: r.type, party_id: r.party_id || null, created_at: new Date(r.created).toISOString(), role: r.live_role || r.role || 'member', cosmetics,
     attachments, avatar: r.avatar || null, edited_at: r.edited ? new Date(r.edited).toISOString() : null, reply,
-    mentions, everyone: !!r.everyone
+    mentions, everyone: !!r.everyone, streak: liveStreak(r.u_streak, r.u_last_daily)
   };
 }
+
+// A daily streak counts while its last claim is within STREAK_GRACE.
+function liveStreak(streak, lastDaily, now) {
+  return streak > 0 && (now || Date.now()) - (lastDaily || 0) < STREAK_GRACE ? streak : 0;
+}
+function streakBonus(streak) { return Math.min(Math.max(0, streak - 1) * STREAK_STEP, STREAK_MAX_BONUS); }
 
 function att(ws) { try { return ws.deserializeAttachment() || {}; } catch (e) { return {}; } }
 const person = a => ({ user: a.user, name: a.name, avatar: a.avatar || null, muted: !!a.muted, camOn: !!a.camOn });
