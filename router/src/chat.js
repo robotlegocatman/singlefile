@@ -27,7 +27,8 @@
  *   GET  /~chat/server                          -> {channels you can see, roles, permissions, me}
  * Chat
  *   GET  /~chat/messages?channel=<c>&limit=<n>  -> {messages}, oldest first
- *   POST /~chat/messages {channel, content}     -> {message}; also sent live to everyone in the room
+ *   POST /~chat/messages {channel, content}     -> {message}; also sent live to everyone in the room. Links (hasLink) are
+ *                                                refused for everyone but the owner, in every room and in edits.
  *   POST /~chat/delete-message {id}             your own message, or anyone's with manage_messages
  *   GET  /~chat/online?id=<browser id>          WebSocket, no sign-in: {online: n}, the number of browsers with Lumen's
  *                                                home page open right now, sent on connecting and whenever it changes.
@@ -225,6 +226,18 @@ const STREAK_GRACE = 48 * 60 * 60 * 1000;
 const STREAK_STEP = 10;                // extra Lux for each streak day after the first
 const STREAK_MAX_BONUS = 70;           // so a week-long streak gives 170 a day, and it stays there
 const TYPING_EVERY = 2500;             // ms between typing notices from one socket
+// Links in messages: only the owner can send them (post, editMessage). Caught: anything with a scheme (https://, http://,
+// ws://, ftp://), www., IP addresses, and name.tld for the endings below (discord.gg, youtu.be, t.me, bit.ly, ...).
+// Full-width dots and invisible characters are read as plain dots / nothing first, so they don't get around it.
+const LINK_TLDS = 'com|net|org|io|gg|co|app|me|to|be|xyz|tv|ly|dev|site|online|store|shop|link|live|info|ru|tk|ml|ga|cf|cc|fm|tech|' +
+  'space|website|club|pro|biz|ai|sh|lol|fun|top|gl|de|fr|ca|au|uk|edu|gov|page|cloud|vip|win|life|world|today|zone|email|click|icu|cn|' +
+  'jp|ws|nu|lat|sbs|cfd|bond|rest|skin|loan|run|art|blog|news|wiki|games|game|fyi|ink|codes|stream|watch|download|mov|zip';
+const LINK_RE = new RegExp('(?:\\b(?:https?|ftp|wss?)\\s*:\\s*/\\s*/|\\bwww\\.[a-z0-9]|\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b|' +
+  '\\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9-]+)*\\.(?:' + LINK_TLDS + ')(?![a-z0-9-]))', 'i');
+function hasLink(text) {
+  const t = String(text || '').normalize('NFKC').replace(/[\u200b-\u200f\u2060\ufeff\u00ad]/g, '').replace(/[。｡．]/g, '.');
+  return LINK_RE.test(t);
+}
 // Lux gifts (wallet/gift). Owners skip these limits.
 const GIFT_MAX = 1000;                 // the most one gift can be
 const GIFT_PER_DAY = 1000;             // the most an account can give away in 24 hours
@@ -1683,6 +1696,7 @@ export class LumenChat extends DurableObject {
     try { files = JSON.parse(msg.attachments || '[]'); } catch (e) {}
     if (!content && !files.length) return fail('A message needs some text. Delete it instead.');
     if (content.length > MAX_TEXT) return fail('Messages can be at most ' + MAX_TEXT + ' characters.');
+    if (user.role !== 'owner' && hasLink(content)) return fail('Links can’t be sent in chat.', 403);
     if (user.role !== 'owner' && this.limited('edit:' + user.id, 10, 10e3)) return fail('You’re editing too fast. Slow down a little.', 429);
     const tags = this.mentionsIn(user, content);
     this.sql.exec('UPDATE messages SET content = ?, edited = ?, mentions = ?, everyone = ? WHERE id = ?',
@@ -1718,6 +1732,7 @@ export class LumenChat extends DurableObject {
     const content = type === 'party' ? user.name + ' started a call' : String(body.content || '').trim();
     if (!content && !files.length) return fail('Type a message first.');
     if (content.length > MAX_TEXT) return fail('Messages can be at most ' + MAX_TEXT + ' characters.');
+    if (type === 'text' && room.id !== FRIEND_BUS && user.role !== 'owner' && hasLink(content)) return fail('Links can’t be sent in chat.', 403);
     if (room.id === FRIEND_BUS) {
       // Friend requests: only about yourself.
       let p;
