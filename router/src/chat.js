@@ -90,6 +90,8 @@
  *                                                "cloudflare", via CF_ANALYTICS_TOKEN), or else this server's own count ("tracked").
  *                                                ai: Lumen AI answers and people per day (14 days), today's busiest
  *                                                accounts, and the account's Workers AI neurons (insights.js aiNeurons).
+ *   GET  /~chat/insights/ads                     -> Adsterra ad revenue for the same page (the owner only; see adsterra.js;
+ *                                                needs the ADSTERRA_API_KEY secret)
  *   GET  /~chat/promo/list                       -> {codes:[{code, lux, items, msg, max_uses, uses, starts, expires, created}],
  *                                                items:[{id, category}]} (items a code can give)
  *   POST /~chat/promo/add {code, lux, items?, uses?, starts?, expires?, msg?}   live at once (uses 0 = unlimited,
@@ -162,6 +164,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { handleSync } from './sync.js';
 import { insights, r2Storage, aiNeurons } from './insights.js';
+import { adsterra } from './adsterra.js';
 import { analytics } from './analytics.js';
 import { cloudFrontVisitor } from './links.js';
 import { relayVisitor } from './relay.js';
@@ -720,6 +723,10 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'insights/ga') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await analytics(this.env));
+      }
+      if (GET && route === 'insights/ads') {   // ad revenue: the owner only
+        if (user.role !== 'owner') return fail('Only the owner can see ad revenue.', 403);
+        return json(await adsterra(this.env));
       }
       if (GET && route === 'insights') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
