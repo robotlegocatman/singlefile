@@ -33,6 +33,14 @@
  *   GET  /~chat/online?id=<browser id>          WebSocket, no sign-in: {online: n}, the number of browsers with Lumen's
  *                                                home page open right now, sent on connecting and whenever it changes.
  *                                                Kept in its own "online" object, apart from the chat. 'ping' -> 'pong'.
+ *                                                Also carries the home page's poll: {poll: null} or {poll: {id, question,
+ *                                                options:[{id, text}], mine, left (ms), votes}} on connecting and when it
+ *                                                changes; the page answers {"vote": {"poll": id, "option": id}}. One vote per
+ *                                                browser id, which can be changed. votes: after voting, if the owner shows them.
+ *   The home page's poll (the owner only; kept in the "online" object). Each answers {polls}, newest first, with counts:
+ *   GET  /~chat/polls
+ *   POST /~chat/polls/save   {id?, question, options:[{id?, text}], ends (ms, 0 = until stopped), show}   no id = a new poll
+ *   POST /~chat/polls/stop | polls/restart | polls/delete {id}      one poll can be running at a time
  *   POST /~chat/ticket   {channel}              -> {ticket}: lets one WebSocket join the room within 30 s
  *   GET  /~chat/ws?ticket=<ticket>              WebSocket: {event:"INSERT", new} / {event:"DELETE", old:{id}} /
  *                                               {event:"TYPING", channel, user:{id, name}} (send {type:"typing"}, at most
@@ -228,6 +236,7 @@ const DAILY_LUX = 100;
 const STREAK_GRACE = 48 * 60 * 60 * 1000;
 const STREAK_STEP = 10;                // extra Lux for each streak day after the first
 const STREAK_MAX_BONUS = 70;           // so a week-long streak gives 170 a day, and it stays there
+const POLL_QUESTION = 200, POLL_OPTION = 60, POLL_OPTIONS = 6;   // the home page's poll: longest texts, most answers
 const TYPING_EVERY = 2500;             // ms between typing notices from one socket
 // Links in messages: only the owner can send them (post, editMessage). Caught: anything with a scheme (https://, http://,
 // ws://, ftp://), www., IP addresses, and name.tld for the endings below (discord.gg, youtu.be, t.me, bit.ly, ...).
@@ -323,11 +332,12 @@ export function chat(request, env) {
   }
   if (request.method === 'POST' && path === 'ai') return askAi(request, env, room(env)); // Lumen AI (ai.js)
   if (path.startsWith('_')) return fail('Not found', 404); // the Worker's own calls to the Durable Object
-  if (path === 'online') return env.CHAT.get(env.CHAT.idFromName('online')).fetch(request);
+  if (path === 'online') return online(env).fetch(request);
   return withVisitorIp(request, env).then(r => room(env).fetch(r));
 }
 
 const room = env => env.CHAT.get(env.CHAT.idFromName('lumen'));
+const online = env => env.CHAT.get(env.CHAT.idFromName('online'));
 const ONLINE_MAX = 5000; // open home pages counted at once; more are turned away
 // Notify sockets (one per signed-in Lumen page).
 const NOTIFY_MAX = 12000;
@@ -512,6 +522,13 @@ export class LumenChat extends DurableObject {
         at INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS lux_gifts_to ON lux_gifts (to_id, id);
       CREATE INDEX IF NOT EXISTS lux_gifts_from ON lux_gifts (from_id, at);`);
+    // The home page's poll (used in the "online" object only). ended = 0 while it runs; counts = {option id: votes}, kept
+    // here so showing them doesn't read every vote.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS polls (id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT NOT NULL, options TEXT NOT NULL,
+        counts TEXT NOT NULL DEFAULT '{}', show INTEGER NOT NULL DEFAULT 0, ends INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
+        ended INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS poll_votes (poll_id INTEGER NOT NULL, voter TEXT NOT NULL, option INTEGER NOT NULL,
+        PRIMARY KEY (poll_id, voter)) WITHOUT ROWID;`);
     // One time: fill mention_index from the last 31 days of messages (counts only look back 30).
     this.ctx.storage.transactionSync(() => {
       if (!this.once('mention-index')) return;
@@ -735,6 +752,12 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'insights/chat') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await this.chatStats());
+      }
+      if (route === 'polls' || route.startsWith('polls/')) {
+        if (user.role !== 'owner') return fail('Only the owner can manage polls.', 403);
+        if (!GET && !POST) return fail('Not found', 404);
+        const r = await online(this.env).pollAdmin(GET ? 'list' : route.slice(6), GET ? {} : await this.body(request));
+        return r.error ? fail(r.error, r.status) : json(r);
       }
       if (route.startsWith('promo/')) {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can manage promo codes.', 403);
@@ -2402,8 +2425,10 @@ export class LumenChat extends DurableObject {
     const given = url.searchParams.get('id') || '';
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1], ['online']);
-    pair[1].serializeAttachment({ online: /^[\w-]{8,64}$/.test(given) ? given : randomToken() });
+    const me = { online: /^[\w-]{8,64}$/.test(given) ? given : randomToken(), ip: request.headers.get('cf-connecting-ip') || '' };
+    pair[1].serializeAttachment(me);
     this.onlineChanged(null);
+    this.pollSend(pair[1], this.pollNow());
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -2412,6 +2437,116 @@ export class LumenChat extends DurableObject {
     const open = this.ctx.getWebSockets('online').filter(w => w !== gone && w.readyState === WebSocket.OPEN);
     const live = JSON.stringify({ online: new Set(open.map(w => att(w).online)).size });
     for (const w of open) { try { w.send(live); } catch (e) {} }
+  }
+
+  // ---- The home page's poll ("online" object only) ----
+  // The running poll, or null. One whose end time has passed is closed here, the next time anyone needs it (open
+  // pages hide it by themselves, from `left`).
+  pollNow() {
+    const p = this.sql.exec('SELECT * FROM polls WHERE ended = 0 ORDER BY id DESC LIMIT 1').toArray()[0];
+    if (!p) return null;
+    if (p.ends && p.ends <= Date.now()) { this.sql.exec('UPDATE polls SET ended = ends WHERE id = ?', p.id); return null; }
+    return { ...p, options: JSON.parse(p.options), counts: JSON.parse(p.counts) };
+  }
+
+  // One page's view of it: its own answer, and, once it has voted, the counts if the owner lets people see them.
+  pollSend(ws, p) {
+    let poll = null;
+    if (p) {
+      const v = this.sql.exec('SELECT option FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, att(ws).online).toArray()[0];
+      poll = { id: p.id, question: p.question, options: p.options, mine: v ? v.option : null, left: p.ends ? p.ends - Date.now() : null,
+        votes: p.show && v ? p.counts : null };
+    }
+    try { ws.send(JSON.stringify({ poll })); } catch (e) {}
+  }
+  pollChanged() {
+    const p = this.pollNow();
+    for (const w of this.ctx.getWebSockets('online')) if (w.readyState === WebSocket.OPEN) this.pollSend(w, p);
+  }
+
+  // {"vote": {"poll": id, "option": id}} from an open page. A whole school can share one address, so that limit is loose.
+  pollVote(ws, me, data) {
+    if (typeof data !== 'string' || data.length > 200) return;
+    let v;
+    try { v = JSON.parse(data).vote; } catch (e) { return; }
+    if (!v || typeof v !== 'object') return;
+    const p = this.pollNow();
+    const option = Number(v.option);
+    if (p && p.id === v.poll && p.options.some(o => o.id === option)
+      && !this.limited('vote:' + me.online, 10, 60e3) && !(me.ip && this.limited('vote-ip:' + me.ip, 120, 60e3))) {
+      const old = this.sql.exec('SELECT option FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, me.online).toArray()[0];
+      if (!old || old.option !== option) {
+        if (old) p.counts[old.option] = Math.max(0, (p.counts[old.option] || 0) - 1);
+        p.counts[option] = (p.counts[option] || 0) + 1;
+        this.ctx.storage.transactionSync(() => {
+          this.sql.exec('INSERT OR REPLACE INTO poll_votes (poll_id, voter, option) VALUES (?, ?, ?)', p.id, me.online, option);
+          this.sql.exec('UPDATE polls SET counts = ? WHERE id = ?', JSON.stringify(p.counts), p.id);
+        });
+      }
+    }
+    this.pollSend(ws, p);
+  }
+
+  // Called by the chat's own object (fetch, polls/*) once it has checked that it's the owner asking.
+  pollAdmin(action, body) {
+    const bad = (error, status = 400) => ({ error, status });
+    const live = this.pollNow();
+    const id = Number(body.id) || 0;
+    const row = id ? this.sql.exec('SELECT * FROM polls WHERE id = ?', id).toArray()[0] : null;
+    if (id && !row) return bad('That poll is gone.', 404);
+    if (action === 'save') {
+      const tidy = v => String(v ?? '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ').replace(/\s+/g, ' ').trim();
+      const question = tidy(body.question);
+      if (!question) return bad('Write a question.');
+      if (question.length > POLL_QUESTION) return bad('The question can be at most ' + POLL_QUESTION + ' characters.');
+      const before = row ? JSON.parse(row.options) : [];
+      const options = [];
+      let next = Math.max(0, ...before.map(o => o.id), ...(row ? Object.keys(JSON.parse(row.counts)).map(Number) : [])) + 1;
+      for (const o of Array.isArray(body.options) ? body.options : []) {
+        const text = tidy(o && o.text);
+        if (!text) continue;
+        if (text.length > POLL_OPTION) return bad('Answers can be at most ' + POLL_OPTION + ' characters.');
+        if (options.some(x => x.text.toLowerCase() === text.toLowerCase())) return bad('Two answers are the same.');
+        const same = before.find(b => b.id === Number(o.id) && !options.some(x => x.id === b.id));
+        options.push({ id: same ? same.id : next++, text });
+      }
+      if (options.length < 2 || options.length > POLL_OPTIONS) return bad('A poll needs 2 to ' + POLL_OPTIONS + ' answers.');
+      const ends = Math.round(Number(body.ends) || 0);
+      if (ends < 0 || (ends && ends <= Date.now())) return bad('That end time is in the past.');
+      if (!row) {
+        if (live) return bad('A poll is already running. Stop it first.', 409);
+        this.sql.exec('INSERT INTO polls (question, options, show, ends, created) VALUES (?, ?, ?, ?, ?)',
+          question, JSON.stringify(options), body.show ? 1 : 0, ends, Date.now());
+      } else {
+        if (row.ended || !live || live.id !== id) return bad('That poll has stopped. Start it again to change it.', 409);
+        // An answer that was taken away loses its votes, and those people can vote again.
+        const counts = {};
+        for (const o of options) counts[o.id] = live.counts[o.id] || 0;
+        this.ctx.storage.transactionSync(() => {
+          for (const o of before) if (!options.some(x => x.id === o.id)) this.sql.exec('DELETE FROM poll_votes WHERE poll_id = ? AND option = ?', id, o.id);
+          this.sql.exec('UPDATE polls SET question = ?, options = ?, counts = ?, show = ?, ends = ? WHERE id = ?',
+            question, JSON.stringify(options), JSON.stringify(counts), body.show ? 1 : 0, ends, id);
+        });
+      }
+    } else if (action === 'stop') {
+      if (!row) return bad('Which poll?');
+      if (!row.ended) this.sql.exec('UPDATE polls SET ended = ? WHERE id = ? AND ended = 0', Date.now(), id);
+    } else if (action === 'restart') {
+      if (!row) return bad('Which poll?');
+      if (live && live.id !== id) return bad('Another poll is running. Stop it first.', 409);
+      this.sql.exec('UPDATE polls SET ended = 0, ends = 0 WHERE id = ? AND ended != 0', id);
+    } else if (action === 'delete') {
+      if (!row) return bad('Which poll?');
+      this.sql.exec('DELETE FROM poll_votes WHERE poll_id = ?', id);
+      this.sql.exec('DELETE FROM polls WHERE id = ?', id);
+    } else if (action !== 'list') return bad('Not found', 404);
+    if (action !== 'list') this.pollChanged();
+    const polls = this.sql.exec('SELECT * FROM polls ORDER BY ended = 0 DESC, id DESC LIMIT 50').toArray().map(p => {
+      const counts = JSON.parse(p.counts);
+      return { id: p.id, question: p.question, options: JSON.parse(p.options).map(o => ({ ...o, votes: counts[o.id] || 0 })),
+        show: !!p.show, ends: p.ends, created: p.created, ended: p.ended };
+    });
+    return { polls };
   }
 
   joinCall(pair, t) {
@@ -2439,6 +2574,7 @@ export class LumenChat extends DurableObject {
   // Room sockets: typing notices. Calls: connection messages for one person, and your mute / camera state for everyone.
   webSocketMessage(ws, data) {
     const me = att(ws);
+    if (me.online) return this.pollVote(ws, me, data);
     if (!me.call && me.channel && me.user && data === '{"type":"typing"}') return this.typing(ws, me);
     if (!me.call || me.replaced || me.left || typeof data !== 'string' || data.length > 60000) return;
     let msg;
