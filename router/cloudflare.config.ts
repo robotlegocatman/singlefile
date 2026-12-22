@@ -8,6 +8,7 @@
 //   (src/insights.js). Its value is set in the dashboard: fancy-unit-4afd → Settings → Variables and Secrets.
 // GA_PROPERTY_ID, GA_SERVICE_KEY: the Google Analytics property number and a Google Cloud service account's JSON key
 //   (project lumen-insights-517102, Viewer on the property) for the insights page's visitors (src/analytics.js). Same place.
+// ADSTERRA_API_KEY: an Adsterra API token for the insights page's ad revenue (src/adsterra.js). Same place.
 // Saving anything in the dashboard drops CHAT's worker name from the remote settings, and the next automatic build
 //   then stops on the difference; deploy once by hand with: cf deploy --force
 import { defineConfig, bindings, exports } from "cf/config";
@@ -29,6 +30,7 @@ export default defineConfig({
       CF_ANALYTICS_TOKEN: bindings.secret(),
       GA_PROPERTY_ID: bindings.secret(),
       GA_SERVICE_KEY: bindings.secret(),
+      ADSTERRA_API_KEY: bindings.secret(),
     },
   },
 });
