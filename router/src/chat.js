@@ -30,13 +30,14 @@
  *   POST /~chat/messages {channel, content}     -> {message}; also sent live to everyone in the room. Links (hasLink) are
  *                                                refused for everyone but the owner, in every room and in edits.
  *   POST /~chat/delete-message {id}             your own message, or anyone's with manage_messages
- *   GET  /~chat/online?id=<browser id>          WebSocket, no sign-in: {online: n}, the number of browsers with Lumen's
+ *   GET  /~chat/online?id=<browser id>&voter=<id>  WebSocket, no sign-in: {online: n}, the number of browsers with Lumen's
  *                                                home page open right now, sent on connecting and whenever it changes.
  *                                                Kept in its own "online" object, apart from the chat. 'ping' -> 'pong'.
  *                                                Also carries the home page's poll: {poll: null} or {poll: {id, question,
  *                                                options:[{id, text}], mine, left (ms), votes}} on connecting and when it
- *                                                changes; the page answers {"vote": {"poll": id, "option": id}}. One vote per
- *                                                browser id, which can be changed. votes: after voting, if the owner shows them.
+ *                                                changes; the page answers {"vote": {"poll": id, "option": id, "voter": id}}.
+ *                                                One vote per voter, which can be changed. voter: an id Lumen shares between
+ *                                                our domains in one browser (without one, the browser id, which it doesn't). votes: after voting, if the owner shows them.
  *   The home page's poll (the owner only; kept in the "online" object). Each answers {polls}, newest first, with counts:
  *   GET  /~chat/polls
  *   POST /~chat/polls/save   {id?, question, options:[{id?, text}], ends (ms, 0 = until stopped), show}   no id = a new poll
@@ -249,6 +250,7 @@ const DAILY_LUX = 100;
 const STREAK_GRACE = 48 * 60 * 60 * 1000;
 const STREAK_STEP = 10;                // extra Lux for each streak day after the first
 const STREAK_MAX_BONUS = 70;           // so a week-long streak gives 170 a day, and it stays there
+const VOTER_ID = /^[\w-]{8,64}$/;   // a page's browser id or voter id (home page poll, users online)
 const POLL_QUESTION = 200, POLL_OPTION = 60, POLL_OPTIONS = 6;   // the home page's poll: longest texts, most answers
 const TYPING_EVERY = 2500;             // ms between typing notices from one socket
 // Links in messages: only the owner can send them (post, editMessage). Caught: anything with a scheme (https://, http://,
@@ -2508,11 +2510,14 @@ export class LumenChat extends DurableObject {
     const given = url.searchParams.get('id') || '';
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1], ['online']);
-    const me = { online: /^[\w-]{8,64}$/.test(given) ? given : randomToken(), ip: request.headers.get('cf-connecting-ip') || '' };
+    const voter = url.searchParams.get('voter') || '';
+    const me = { online: VOTER_ID.test(given) ? given : randomToken(), voter: VOTER_ID.test(voter) ? voter : '', ip: request.headers.get('cf-connecting-ip') || '' };
     pair[1].serializeAttachment(me);
     this.onlineChanged(null);
     try { pair[1].send(JSON.stringify({ ads: { popEvery: this.popEvery() } })); } catch (e) {}
-    this.pollSend(pair[1], this.pollNow());
+    const poll = this.pollNow();
+    this.pollJoin(me, poll);
+    this.pollSend(pair[1], poll);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -2546,11 +2551,27 @@ export class LumenChat extends DurableObject {
     return { ...p, options: JSON.parse(p.options), counts: JSON.parse(p.counts) };
   }
 
+  // A vote this browser gave under its id on this domain alone (before our domains shared one, or on two of them at
+  // once) becomes the shared voter's; if that one has voted too, only its vote counts.
+  pollJoin(me, p) {
+    if (!p || !me.voter || me.voter === me.online) return;
+    const vote = id => this.sql.exec('SELECT option FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, id).toArray()[0];
+    const old = vote(me.online);
+    if (!old) return;
+    const both = !!vote(me.voter);
+    if (both) p.counts[old.option] = Math.max(0, (p.counts[old.option] || 0) - 1);
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, me.online);
+      if (both) this.sql.exec('UPDATE polls SET counts = ? WHERE id = ?', JSON.stringify(p.counts), p.id);
+      else this.sql.exec('INSERT INTO poll_votes (poll_id, voter, option) VALUES (?, ?, ?)', p.id, me.voter, old.option);
+    });
+  }
+
   // One page's view of it: its own answer, and, once it has voted, the counts if the owner lets people see them.
   pollSend(ws, p) {
     let poll = null;
     if (p) {
-      const v = this.sql.exec('SELECT option FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, att(ws).online).toArray()[0];
+      const v = this.sql.exec('SELECT option FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, voterOf(att(ws))).toArray()[0];
       poll = { id: p.id, question: p.question, options: p.options, mine: v ? v.option : null, left: p.ends ? p.ends - Date.now() : null,
         votes: p.show && v ? p.counts : null };
     }
@@ -2571,14 +2592,22 @@ export class LumenChat extends DurableObject {
     const option = Number(v.option);
     if (p && p.id === v.poll && p.options.some(o => o.id === option)
       && !this.limited('vote:' + me.online, 10, 60e3) && !(me.ip && this.limited('vote-ip:' + me.ip, 120, 60e3))) {
-      const old = this.sql.exec('SELECT option FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, me.online).toArray()[0];
+      if (typeof v.voter === 'string' && v.voter !== me.voter && VOTER_ID.test(v.voter)) {
+        me.voter = v.voter;
+        ws.serializeAttachment(me);
+        this.pollJoin(me, p);
+      }
+      const voter = voterOf(me);
+      const old = this.sql.exec('SELECT option FROM poll_votes WHERE poll_id = ? AND voter = ?', p.id, voter).toArray()[0];
       if (!old || old.option !== option) {
         if (old) p.counts[old.option] = Math.max(0, (p.counts[old.option] || 0) - 1);
         p.counts[option] = (p.counts[option] || 0) + 1;
         this.ctx.storage.transactionSync(() => {
-          this.sql.exec('INSERT OR REPLACE INTO poll_votes (poll_id, voter, option) VALUES (?, ?, ?)', p.id, me.online, option);
+          this.sql.exec('INSERT OR REPLACE INTO poll_votes (poll_id, voter, option) VALUES (?, ?, ?)', p.id, voter, option);
           this.sql.exec('UPDATE polls SET counts = ? WHERE id = ?', JSON.stringify(p.counts), p.id);
         });
+        // this browser's other open pages, on any of our domains
+        for (const w of this.ctx.getWebSockets('online')) if (w !== ws && w.readyState === WebSocket.OPEN && voterOf(att(w)) === voter) this.pollSend(w, p);
       }
     }
     this.pollSend(ws, p);
@@ -2800,5 +2829,6 @@ function liveStreak(streak, lastDaily, now) {
 }
 function streakBonus(streak) { return Math.min(Math.max(0, streak - 1) * STREAK_STEP, STREAK_MAX_BONUS); }
 
+const voterOf = a => a.voter || a.online;   // who a home page's poll vote belongs to
 function att(ws) { try { return ws.deserializeAttachment() || {}; } catch (e) { return {}; } }
 const person = a => ({ user: a.user, name: a.name, avatar: a.avatar || null, muted: !!a.muted, camOn: !!a.camOn });
