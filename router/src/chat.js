@@ -41,17 +41,23 @@
  *   GET  /~chat/polls
  *   POST /~chat/polls/save   {id?, question, options:[{id?, text}], ends (ms, 0 = until stopped), show}   no id = a new poll
  *   POST /~chat/polls/stop | polls/restart | polls/delete {id}      one poll can be running at a time
+ *                                               The same socket carries {ads: {popEvery}}: the fewest minutes between popunder
+ *                                               ads in one browser (0 = none), on connecting and when the owner changes it.
  *   POST /~chat/ticket   {channel}              -> {ticket}: lets one WebSocket join the room within 30 s
  *   GET  /~chat/ws?ticket=<ticket>              WebSocket: {event:"INSERT", new} / {event:"DELETE", old:{id}} /
  *                                               {event:"TYPING", channel, user:{id, name}} (send {type:"typing"}, at most
  *                                               once every TYPING_EVERY per socket; others in the room get it) /
- *                                               {event:"SERVER"} (channels or roles changed) / {event:"SIGNED_OUT"}
+ *                                               {event:"SERVER"} (channels or roles changed) / {event:"SIGNED_OUT"} /
+ *                                               {event:"DMS", dms:{channel: n}}: your unread DMs, on joining and whenever they
+ *                                               change (send {type:"read"} while looking at a DM to mark it read)
  *   POST /~chat/ticket   {notify: "all"|"mentions"}  -> {ticket} for a notify socket: each signed-in Lumen page keeps one,
  *                                               so messages can pop up while you're browsing or playing. It gets
  *                                               {event:"NOTIFY", message, where:{channel, name, server}, direct} for new
  *                                               messages (and calls) in rooms you can open, from other people: DMs,
  *                                               mentions, replies to you and @everyone (direct: true) always, the rest
- *                                               only with "all". {event:"NOTIFY_END", party_id}: a call ended.
+ *                                               only with "all". {event:"NOTIFY_END", party_id}: a call ended,
+ *                                               or you answered or declined it in another tab (send {type:"declined", call}
+ *                                               when declining), so it stops ringing here.
  *   GET  /~chat/push/key                        -> {key}: the public key browsers subscribe to Web Push with (push.js)
  *   POST /~chat/push/subscribe {subscription, dev, mode, calls}   this browser gets the same notifications as a
  *                                               notify socket, as Web Push, while none of your Lumen pages is open.
@@ -100,6 +106,8 @@
  *                                                accounts, and the account's Workers AI neurons (insights.js aiNeurons).
  *   GET  /~chat/insights/ads                     -> Adsterra ad revenue for the same page (the owner only; see adsterra.js;
  *                                                needs the ADSTERRA_API_KEY secret)
+ *   GET  /~chat/insights/popunder                -> {minutes}: the popunder setting (the owner only)
+ *   POST /~chat/insights/popunder {minutes}      0 to 1440, 0 = no popunders; open pages get it at once
  *   GET  /~chat/promo/list                       -> {codes:[{code, lux, items, msg, max_uses, uses, starts, expires, created}],
  *                                                items:[{id, category}]} (items a code can give)
  *   POST /~chat/promo/add {code, lux, items?, uses?, starts?, expires?, msg?}   live at once (uses 0 = unlimited,
@@ -338,6 +346,7 @@ export function chat(request, env) {
 
 const room = env => env.CHAT.get(env.CHAT.idFromName('lumen'));
 const online = env => env.CHAT.get(env.CHAT.idFromName('online'));
+const POP_EVERY = 5, POP_EVERY_MAX = 1440;   // minutes between popunder ads: until the owner picks, and the most
 const ONLINE_MAX = 5000; // open home pages counted at once; more are turned away
 // Notify sockets (one per signed-in Lumen page).
 const NOTIFY_MAX = 12000;
@@ -481,6 +490,8 @@ export class LumenChat extends DurableObject {
       CREATE INDEX IF NOT EXISTS cserver_members_by_user ON cserver_members (user_id);
       CREATE TABLE IF NOT EXISTS mention_reads (user_id TEXT NOT NULL, channel TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (user_id, channel));
+      CREATE TABLE IF NOT EXISTS dm_unread (user_id TEXT NOT NULL, channel TEXT NOT NULL, message_id INTEGER NOT NULL,
+        PRIMARY KEY (user_id, channel, message_id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS user_prefs (user_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL);
     `);
     this.addColumns('users', {
@@ -744,6 +755,13 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'insights/ads') {   // ad revenue: the owner only
         if (user.role !== 'owner') return fail('Only the owner can see ad revenue.', 403);
         return json(await adsterra(this.env));
+      }
+      if ((GET || POST) && route === 'insights/popunder') {   // how often popunder ads can show: the owner only
+        if (user.role !== 'owner') return fail('Only the owner can change how often ads show.', 403);
+        if (GET) return json({ minutes: await online(this.env).popEvery() });
+        const { minutes } = await this.body(request);
+        if (!Number.isInteger(minutes) || minutes < 0 || minutes > POP_EVERY_MAX) return fail('Pick a whole number of minutes, up to ' + POP_EVERY_MAX + ' (a day).');
+        return json({ minutes: await online(this.env).setPopEvery(minutes) });
       }
       if (GET && route === 'insights') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
@@ -1356,7 +1374,7 @@ export class LumenChat extends DurableObject {
     for (const s of this.sql.exec('SELECT id FROM cservers WHERE owner_id = ?', user.id).toArray()) this.csDestroy(s.id);
     for (const m of this.sql.exec('SELECT server_id FROM cserver_members WHERE user_id = ?', user.id).toArray()) this.csRemoveMember(m.server_id, user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
-    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs', 'push_subs', 'ai_usage']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
+    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs', 'push_subs', 'ai_usage', 'dm_unread']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
       UNION SELECT to_id FROM friend_requests WHERE from_id = ? UNION SELECT from_id FROM friend_requests WHERE to_id = ?`,
       user.id, user.id, user.id, user.id).toArray().map(r => r.id);
@@ -1628,6 +1646,7 @@ export class LumenChat extends DurableObject {
     if (action === 'remove') {
       const [a, b] = [user.id, id].sort();
       this.sql.exec('DELETE FROM friends WHERE a = ? AND b = ?', a, b);
+      this.dmRead(a, 'dm_' + a + '_' + b); this.dmRead(b, 'dm_' + a + '_' + b);   // that DM is closed now
       return done('Removed ' + name + ' from your friends.', id);
     }
     return fail('Not found', 404);
@@ -1798,10 +1817,15 @@ export class LumenChat extends DurableObject {
       this.dropMessageFiles(cut, room.id, room.id, KEEP_PER_ROOM);
       this.sql.exec('DELETE FROM messages WHERE ' + cut, room.id, room.id, KEEP_PER_ROOM);
       this.sql.exec('DELETE FROM mention_index WHERE created < ?', Date.now() - 31 * DAY_MS);
+      // Someone who never comes back: remember only their latest 100 unread in this DM.
+      const to = this.dmOther(room.id, user.id);
+      if (to) this.sql.exec(`DELETE FROM dm_unread WHERE user_id = ? AND channel = ? AND message_id <=
+        (SELECT message_id FROM dm_unread WHERE user_id = ? AND channel = ? ORDER BY message_id DESC LIMIT 1 OFFSET 100)`, to, room.id, to, room.id);
     }
     const message = this.messageRow(saved.id) || row({ ...saved, avatar: user.avatar });
     this.broadcast(room.id, { event: 'INSERT', new: message });
     this.pingMentions(saved);
+    this.dmUnread(saved);
     if (room.id !== FRIEND_BUS) this.notifyMessage(saved, message, room);
     return json({ message });
   }
@@ -1850,6 +1874,32 @@ export class LumenChat extends DurableObject {
     }
     this.toUser(user.id, { event: 'MENTIONS' });   // your other tabs clear their badges too
     return json(this.mentionCounts(user));
+  }
+
+  // Unread DMs, for the red count on Messages: one dm_unread row per message (or call) the other person hasn't seen.
+  // Their open pages get the counts themselves ({event:"DMS"}), so nobody has to ask for them.
+  // dmOther: who else is in this DM. Null if it isn't your DM (or the ids are the wrong way round, which no page uses).
+  dmOther(channel, userId) {
+    const dm = DM_RE.exec(channel);
+    return dm && dm[1] < dm[2] && (dm[1] === userId || dm[2] === userId) ? (dm[1] === userId ? dm[2] : dm[1]) : null;
+  }
+  dmUnread(msg) {
+    const to = this.dmOther(msg.channel, msg.user_id);
+    if (!to) return;
+    this.sql.exec('INSERT OR IGNORE INTO dm_unread (user_id, channel, message_id) VALUES (?, ?, ?)', to, msg.channel, msg.id);
+    this.dmPing(to);
+    this.dmRead(msg.user_id, msg.channel);   // answering counts as having read it
+  }
+  dmRead(userId, channel) {
+    if (this.sql.exec('DELETE FROM dm_unread WHERE user_id = ? AND channel = ?', userId, channel).rowsWritten) this.dmPing(userId);
+  }
+  dmCounts(userId) {
+    const dms = {};
+    for (const r of this.sql.exec('SELECT d.channel, COUNT(*) AS n FROM dm_unread d JOIN messages m ON m.id = d.message_id WHERE d.user_id = ? GROUP BY d.channel', userId)) dms[r.channel] = r.n;
+    return { event: 'DMS', dms };
+  }
+  dmPing(userId) {
+    if (this.ctx.getWebSockets('u:' + userId).length) this.toUser(userId, this.dmCounts(userId));
   }
 
   // A message mentions or replies to people (or @everyone): their open pages refresh their mention counts.
@@ -2080,6 +2130,8 @@ export class LumenChat extends DurableObject {
     this.dropMessageFiles('id = ?', msg.id);
     this.pingMentions(msg);   // before the delete, so a reply still finds who it answered
     this.sql.exec('DELETE FROM messages WHERE id = ?', msg.id);
+    const to = this.dmOther(msg.channel, msg.user_id);
+    if (to && this.sql.exec('DELETE FROM dm_unread WHERE user_id = ? AND channel = ? AND message_id = ?', to, msg.channel, msg.id).rowsWritten) this.dmPing(to);
     this.broadcast(msg.channel, { event: 'DELETE', old: { id: msg.id, channel: msg.channel } });
     return json({ ok: true });
   }
@@ -2414,6 +2466,7 @@ export class LumenChat extends DurableObject {
     }
     this.ctx.acceptWebSocket(pair[1], [t.channel, 'u:' + t.user]);   // 'u:<id>': mention updates reach any room you have open
     pair[1].serializeAttachment({ user: t.user, channel: t.channel });
+    try { pair[1].send(JSON.stringify(this.dmCounts(t.user))); } catch (e) {}
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -2428,6 +2481,7 @@ export class LumenChat extends DurableObject {
     const me = { online: /^[\w-]{8,64}$/.test(given) ? given : randomToken(), ip: request.headers.get('cf-connecting-ip') || '' };
     pair[1].serializeAttachment(me);
     this.onlineChanged(null);
+    try { pair[1].send(JSON.stringify({ ads: { popEvery: this.popEvery() } })); } catch (e) {}
     this.pollSend(pair[1], this.pollNow());
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -2437,6 +2491,19 @@ export class LumenChat extends DurableObject {
     const open = this.ctx.getWebSockets('online').filter(w => w !== gone && w.readyState === WebSocket.OPEN);
     const live = JSON.stringify({ online: new Set(open.map(w => att(w).online)).size });
     for (const w of open) { try { w.send(live); } catch (e) {} }
+  }
+
+  // Minutes between popunder ads ("online" object only). The chat's own object calls these (fetch, insights/popunder)
+  // once it has checked that it's the owner asking.
+  popEvery() {
+    const row = this.sql.exec("SELECT v FROM meta WHERE k = 'pop-every'").toArray()[0];
+    return row ? Number(row.v) : POP_EVERY;
+  }
+  setPopEvery(minutes) {
+    this.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('pop-every', ?)", String(minutes));
+    const msg = JSON.stringify({ ads: { popEvery: minutes } });
+    for (const w of this.ctx.getWebSockets('online')) { try { w.send(msg); } catch (e) {} }
+    return minutes;
   }
 
   // ---- The home page's poll ("online" object only) ----
@@ -2561,7 +2628,14 @@ export class LumenChat extends DurableObject {
     pair[1].serializeAttachment(me);
     pair[1].send(JSON.stringify({ event: 'CALL_STATE', host: t.host, participants: this.callPeople(t.call).filter(p => p.user !== t.user) }));
     this.callSend(t.call, { event: 'CALL_JOIN', participant: person(me) }, t.user);
+    this.stopRinging(t.user, t.call);
     return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  // You answered or declined a call: it stops ringing on all your open Lumen pages.
+  stopRinging(userId, call) {
+    const live = JSON.stringify({ event: 'NOTIFY_END', party_id: call });
+    for (const w of this.ctx.getWebSockets('notify')) if (att(w).user === userId) { try { w.send(live); } catch (e) {} }
   }
 
   callSockets(call) { return this.ctx.getWebSockets('call:' + call).filter(w => { const a = att(w); return !a.replaced && !a.left; }); }
@@ -2576,6 +2650,12 @@ export class LumenChat extends DurableObject {
     const me = att(ws);
     if (me.online) return this.pollVote(ws, me, data);
     if (!me.call && me.channel && me.user && data === '{"type":"typing"}') return this.typing(ws, me);
+    if (!me.call && me.channel && me.user && data === '{"type":"read"}') { if (!me.gone && this.dmOther(me.channel, me.user)) this.dmRead(me.user, me.channel); return; }
+    if (me.notify) {
+      const no = typeof data === 'string' && /^\{"type":"declined","call":"([\w-]{1,80})"\}$/.exec(data);
+      if (no) this.stopRinging(me.user, no[1]);
+      return;
+    }
     if (!me.call || me.replaced || me.left || typeof data !== 'string' || data.length > 60000) return;
     let msg;
     try { msg = JSON.parse(data); } catch (e) { return; }
