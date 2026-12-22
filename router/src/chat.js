@@ -63,7 +63,12 @@
  *                                               notify socket, as Web Push, while none of your Lumen pages is open.
  *                                               dev: the browser's id (one subscription per browser and account).
  *                                               Tied to this sign-in: signing out ends it.
- *   POST /~chat/push/unsubscribe {endpoint}
+ *                                               It also gets them while your pages are open but can't show one: in the
+ *                                               background, on a link where the browser hasn't allowed notifications. Those
+ *                                               pages say so on their notify socket: {type:"cover", on: false}.
+ *   POST /~chat/push/unsubscribe {endpoint} or {dev}
+ *   POST /~chat/push/settings {dev, mode, calls}  -> {found}: changes this browser's from another Lumen link
+ *   POST /~chat/push/test {dev}                  -> {found}: sends it a test notification
  *   GET  /~chat/ai                              -> {used, limit, left, resetAt}: Lumen AI answers today (limit 0: none)
  *   POST /~chat/ai {messages}                   -> Lumen AI's answer, streamed (the Worker answers this: ai.js)
  * Moderation                                     user = username or id
@@ -687,7 +692,7 @@ export class LumenChat extends DurableObject {
       if (POST && route === 'logout') {
         const hash = await sha256(this.bearer(request));
         this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', hash);
-        this.sql.exec('DELETE FROM push_subs WHERE token_hash = ?', hash);
+        // its push subscription stays, unused (only live sign-ins get pushes), until the same account signs in there again
         return json({ ok: true });
       }
       if (POST && route === 'delete-account') return await this.deleteAccount(user, await this.body(request));
@@ -710,6 +715,8 @@ export class LumenChat extends DurableObject {
       if (GET && route === 'push/key') return json({ key: (await vapidKeys(this.sql)).pub });
       if (POST && route === 'push/subscribe') return await this.pushSubscribe(user, request, await this.body(request));
       if (POST && route === 'push/unsubscribe') return this.pushUnsubscribe(user, await this.body(request));
+      if (POST && route === 'push/settings') return this.pushSettings(user, request, await this.body(request));
+      if (POST && route === 'push/test') return this.pushTest(user, await this.body(request));
       if (GET && route === 'ai') return json(this.aiUsage(user));
       if (POST && route === '_ai/use') return this.aiUse(user);
       if (POST && route === '_ai/refund') return this.aiRefund(user);
@@ -1978,8 +1985,10 @@ export class LumenChat extends DurableObject {
       try { ws.send(out[k]); } catch (e) {}
     }
     if (pushes.length) {
-      const open = new Set(socks.map(w => att(w).user));   // a Lumen page open anywhere shows it itself
-      this.pushMessage(saved, message, where, !!dm, pushes.filter(p => !open.has(p.user_id) && canSee(p.user_id)), isDirect);
+      // A Lumen page open anywhere shows it itself, unless they're all in the background where they can't (bare).
+      const open = new Set(), links = new Map();
+      for (const w of socks) { const a = att(w); if (a.bare) links.set(a.user, a.from); else open.add(a.user); }
+      this.pushMessage(saved, message, where, !!dm, pushes.filter(p => !open.has(p.user_id) && canSee(p.user_id)), isDirect, links);
     }
   }
 
@@ -2008,7 +2017,8 @@ export class LumenChat extends DurableObject {
 
   // Send it to each browser that wants it (by its settings, as Lumen's own popups decide), at most 40 at a time
   // (the free plan allows 50 outside calls per request), people it's for first. Gone subscriptions are removed.
-  pushMessage(saved, message, where, dm, subs, isDirect) {
+  // links: account -> the Lumen link they have open, if any.
+  pushMessage(saved, message, where, dm, subs, isDirect, links) {
     const call = saved.type === 'party';
     const list = subs.filter(s => call ? !!s.calls && (dm || s.mode === 'all') : s.mode !== 'off' && (s.mode === 'all' || isDirect(s.user_id)))
       .sort((a, b) => isDirect(b.user_id) - isDirect(a.user_id)).slice(0, 40);
@@ -2031,7 +2041,7 @@ export class LumenChat extends DurableObject {
       const keys = await vapidKeys(this.sql);
       const gone = [];
       await Promise.all(list.map(async s => {
-        const status = await sendPush(keys, s, data, { ttl: call ? 60 : 3600, urgency: dm || call || isDirect(s.user_id) ? 'high' : 'normal' });
+        const status = await sendPush(keys, s, { ...data, u: links.get(s.user_id) || undefined }, { ttl: call ? 60 : 3600, urgency: dm || call || isDirect(s.user_id) ? 'high' : 'normal' });
         if (status === 404 || status === 410) gone.push(s.endpoint);
       }));
       for (const e of gone) this.sql.exec('DELETE FROM push_subs WHERE endpoint = ?', e);
@@ -2057,8 +2067,27 @@ export class LumenChat extends DurableObject {
   }
 
   pushUnsubscribe(user, body) {
-    this.sql.exec('DELETE FROM push_subs WHERE user_id = ? AND endpoint = ?', user.id, String(body.endpoint || ''));
+    if (body.dev) this.sql.exec('DELETE FROM push_subs WHERE user_id = ? AND dev = ?', user.id, String(body.dev));
+    else this.sql.exec('DELETE FROM push_subs WHERE user_id = ? AND endpoint = ?', user.id, String(body.endpoint || ''));
     return json({ ok: true });
+  }
+
+  // One browser has one subscription, made on one Lumen link; these reach it from the others.
+  // Signing out only pauses it: signing in again on any link in that browser turns it back on (its token_hash is renewed).
+  async pushSettings(user, request, body) {
+    const hash = await sha256(this.bearer(request));
+    const mode = ['all', 'mentions', 'off'].includes(body.mode) ? body.mode : 'mentions';
+    const n = this.sql.exec(`UPDATE push_subs SET mode = ?, calls = ?, token_hash = ? WHERE user_id = ? AND dev = ? RETURNING endpoint`,
+      mode, body.calls === false ? 0 : 1, hash, user.id, String(body.dev || '')).toArray().length;
+    return json({ found: n > 0 });
+  }
+  async pushTest(user, body) {
+    if (this.limited('push-test:' + user.id, 5, 60e3)) return fail('That’s a lot of tests. Wait a minute.', 429);
+    const s = this.sql.exec('SELECT endpoint, p256dh, auth FROM push_subs WHERE user_id = ? AND dev = ? AND token_hash IN (SELECT token_hash FROM sessions)', user.id, String(body.dev || '')).toArray()[0];
+    if (!s) return json({ found: false });
+    const status = await sendPush(await vapidKeys(this.sql), s, { t: 'Lumen', b: 'This is how a message looks while Lumen is in the background. 👋', g: 'lumen-test' }, { ttl: 60, urgency: 'high' });
+    if (status === 404 || status === 410) this.sql.exec('DELETE FROM push_subs WHERE endpoint = ?', s.endpoint);
+    return json({ found: status >= 200 && status < 300 });
   }
 
   toUser(userId, payload) {
@@ -2461,7 +2490,8 @@ export class LumenChat extends DurableObject {
     if (t.notify) {
       if (this.ctx.getWebSockets('notify').length >= NOTIFY_MAX) return fail('Busy.', 503);
       this.ctx.acceptWebSocket(pair[1], ['notify']);
-      pair[1].serializeAttachment({ user: t.user, notify: t.notify });
+      const from = request.headers.get('origin') || '';   // the link it's open on: a click on a push opens Lumen there
+      pair[1].serializeAttachment({ user: t.user, notify: t.notify, from: /^https?:\/\/[\w.:-]{1,200}$/.test(from) ? from : '' });
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
     this.ctx.acceptWebSocket(pair[1], [t.channel, 'u:' + t.user]);   // 'u:<id>': mention updates reach any room you have open
@@ -2652,6 +2682,11 @@ export class LumenChat extends DurableObject {
     if (!me.call && me.channel && me.user && data === '{"type":"typing"}') return this.typing(ws, me);
     if (!me.call && me.channel && me.user && data === '{"type":"read"}') { if (!me.gone && this.dmOther(me.channel, me.user)) this.dmRead(me.user, me.channel); return; }
     if (me.notify) {
+      if (data === '{"type":"cover","on":false}' || data === '{"type":"cover","on":true}') {
+        me.bare = data.includes('false');
+        try { ws.serializeAttachment(me); } catch (e) {}
+        return;
+      }
       const no = typeof data === 'string' && /^\{"type":"declined","call":"([\w-]{1,80})"\}$/.exec(data);
       if (no) this.stopRinging(me.user, no[1]);
       return;
