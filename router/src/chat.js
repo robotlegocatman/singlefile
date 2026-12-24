@@ -99,7 +99,17 @@
  *                                                open pages get {event:"LUX_GIFT", gift}.
  *   GET  /~chat/wallet/gifts                     -> {received, sent, limits}: the last 20 each way
  *   POST /~chat/wallet/gifts/seen                the gifts in your wallet's newGifts have been shown
- *   GET  /~chat/leaderboard                      -> {lux, chats}, each {top: [{rank, n, id, username, displayName, avatar, role,
+ *   Earning and spending more (economy.js):
+ *   POST /~chat/quests/play {start: true} | {}   a game was opened / has been open long enough (the "play" quest) -> {wallet}
+ *   POST /~chat/lux/drop {channel, lux, spots}   the owner only: the first `spots` people to click get `lux` each -> {message}
+ *   POST /~chat/lux/drop/claim {id}              -> {message, drop, wallet}
+ *   GET  /~chat/trades                           -> {incoming, outgoing, past, fee, max, canTradeAt, wallet}
+ *   GET  /~chat/trades/with?name=<name>          -> {person, items}: what someone has that can be traded
+ *   POST /~chat/trades/offer {to, give:[item], get:[item], giveLux, getLux}
+ *   POST /~chat/trades/answer {id, answer: accept|decline|cancel}
+ *                                                Live: {event:"QUEST", done, bonus, lux, quests}, {event:"DROP", message_id, drop},
+ *                                                {event:"TRADE", what: offer|accepted|declined|cancelled, by, waiting}
+ *   GET  /~chat/leaderboard                      -> {lux, chats, streak}, each {top: [{rank, n, id, username, displayName, avatar, role,
  *                                                roleName, roleColor, cosmetics, streak}], me: {rank, n}, people}: who has the most
  *                                                Lux now, and who has sent the most messages in the official server's channels
  *                                                (users.sent: not DMs, custom servers or calls; deleting one takes it off). The
@@ -196,6 +206,7 @@ import { analytics } from './analytics.js';
 import { cloudFrontVisitor } from './links.js';
 import { relayVisitor } from './relay.js';
 import { vapidKeys, validSubscription, sendPush } from './push.js';
+import { streakReward, nextStreakReward, weeklyShop, questHit, questView, questPlay, dropView, dropMake, dropClaim, trades, tradesWaiting, feeTo } from './economy.js';
 import { askAi, PER_DAY as AI_PER_DAY, PER_MINUTE as AI_PER_MINUTE, MODEL as AI_MODEL, nextReset, today } from './ai.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
@@ -290,7 +301,14 @@ const CATALOG = {
   col_rose: ['color', 110], col_gradient: ['color', 250], col_exclusive_prism: ['color', 0, 'code'],
   font_slab: ['font', 80], font_mono: ['font', 80], font_comic: ['font', 100], font_modern: ['font', 100],
   font_retro: ['font', 110], font_pixel: ['font', 120], font_script: ['font', 130], font_bubble: ['font', 140],
-  font_spooky: ['font', 150], font_arcade: ['font', 160]
+  font_spooky: ['font', 150], font_arcade: ['font', 160],
+  // Things to save up for.
+  col_aurora: ['color', 600], col_inferno: ['color', 900], col_galaxy: ['color', 1500], fx_inferno: ['effect', 1000], fx_orbit: ['effect', 1800],
+  tag_legend: ['tag', 1200], tag_whale: ['tag', 5000], acc_wings: ['accessory', 1600], acc_diamond: ['accessory', 3000],
+  // The rotating shop: only for sale in their week (WEEKLY in economy.js).
+  acc_snowcap: ['accessory', 350, 'weekly'], fx_frost: ['effect', 400, 'weekly'], col_glacier: ['color', 450, 'weekly'], tag_frosty: ['tag', 300, 'weekly'],
+  acc_tophat: ['accessory', 400, 'weekly'], fx_royal: ['effect', 450, 'weekly'], col_sunset: ['color', 450, 'weekly'], tag_boss: ['tag', 350, 'weekly'],
+  acc_bunny: ['accessory', 350, 'weekly'], fx_toxic: ['effect', 400, 'weekly'], col_toxic: ['color', 450, 'weekly'], tag_gamer: ['tag', 300, 'weekly']
 };
 
 // Files. Pictures, GIFs and videos only; served with their own type, never as a page.
@@ -512,7 +530,8 @@ export class LumenChat extends DurableObject {
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
       avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''", display_name: 'TEXT',
-      mentions_read: 'INTEGER NOT NULL DEFAULT 0', streak: 'INTEGER NOT NULL DEFAULT 0', sent: 'INTEGER NOT NULL DEFAULT 0'
+      mentions_read: 'INTEGER NOT NULL DEFAULT 0', streak: 'INTEGER NOT NULL DEFAULT 0', sent: 'INTEGER NOT NULL DEFAULT 0',
+      streak_paid: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER',
@@ -546,6 +565,16 @@ export class LumenChat extends DurableObject {
         at INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS lux_gifts_to ON lux_gifts (to_id, id);
       CREATE INDEX IF NOT EXISTS lux_gifts_from ON lux_gifts (from_id, at);`);
+    // economy.js: today's quests (one row per account), Lux drops (by their message) and who got them, and trades.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS quests (user_id TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS drops (message_id INTEGER PRIMARY KEY, lux INTEGER NOT NULL, spots INTEGER NOT NULL, created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS drop_claims (message_id INTEGER NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (message_id, user_id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY AUTOINCREMENT, from_id TEXT NOT NULL, to_id TEXT NOT NULL, give TEXT NOT NULL,
+        get TEXT NOT NULL, give_lux INTEGER NOT NULL, get_lux INTEGER NOT NULL, fee INTEGER NOT NULL, status TEXT NOT NULL,
+        at INTEGER NOT NULL, done INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS trades_to ON trades (to_id, status);
+      CREATE INDEX IF NOT EXISTS trades_from ON trades (from_id, status);`);
     // The home page's poll (used in the "online" object only). ended = 0 while it runs; counts = {option id: votes}, kept
     // here so showing them doesn't read every vote.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS polls (id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT NOT NULL, options TEXT NOT NULL,
@@ -611,6 +640,7 @@ export class LumenChat extends DurableObject {
       const counts = this.sql.exec("SELECT user_id, COUNT(*) AS n FROM messages WHERE type = 'text' AND channel IN (SELECT id FROM channels) GROUP BY user_id").toArray();
       for (const c of counts) this.sql.exec('UPDATE users SET sent = ? WHERE id = ?', c.n, c.user_id);
     });
+    if (this.once('fee-look')) feeTo(this, OWNER_IDS[0]);   // keeps Lumen_official's id from the start
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     this.tickets = new Map();   // ticket -> {user, channel, until}
     this.hits = new Map();      // rate limits: key -> [timestamps]
@@ -666,6 +696,7 @@ export class LumenChat extends DurableObject {
     const u = this.aiUsage(user);
     if (u.limit && u.left <= 0) return json({ error: 'You’ve used your ' + u.limit + ' Lumen AI answers for today. More at 00:00 UTC.', ...u, limited: true }, 429);
     if (user.role !== 'owner' && this.limited('ai:' + user.id, AI_PER_MINUTE, 60e3)) return fail('You’re asking too fast. Wait a moment.', 429);
+    questHit(this, user.id, 'ai');
     this.sql.exec('INSERT INTO ai_usage (user_id, day, n) VALUES (?, ?, 1) ON CONFLICT (user_id, day) DO UPDATE SET n = n + 1', user.id, this.aiDay);
     return json({ left: u.limit ? u.left - 1 : -1, limit: u.limit });
   }
@@ -770,6 +801,11 @@ export class LumenChat extends DurableObject {
         return json({ wallet: this.wallet(user.id) });
       }
       if (GET && route === 'leaderboard') return this.leaderboard(user);
+      if (POST && route === 'quests/play') return questPlay(this, user, await this.body(request));
+      if (POST && route === 'lux/drop') return dropMake(this, user, await this.body(request));
+      if (POST && route === 'lux/drop/claim') return dropClaim(this, user, await this.body(request));
+      if (GET && (route === 'trades' || route === 'trades/with')) return trades(this, user, route === 'trades' ? 'list' : 'with', url, {}, CATALOG, OWNER_IDS[0]);
+      if (POST && (route === 'trades/offer' || route === 'trades/answer')) return trades(this, user, route.slice(7), url, await this.body(request), CATALOG, OWNER_IDS[0]);
       if (GET && route === 'insights/ga') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await analytics(this.env));
@@ -1396,11 +1432,12 @@ export class LumenChat extends DurableObject {
     for (const s of this.sql.exec('SELECT id FROM cservers WHERE owner_id = ?', user.id).toArray()) this.csDestroy(s.id);
     for (const m of this.sql.exec('SELECT server_id FROM cserver_members WHERE user_id = ?', user.id).toArray()) this.csRemoveMember(m.server_id, user.id);
     this.dropFiles(this.sql.exec('SELECT key FROM uploads WHERE user_id = ?', user.id).toArray().map(r => r.key).concat(user.avatar || [], user.banner || []));
-    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs', 'push_subs', 'ai_usage', 'dm_unread']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
+    for (const t of ['sessions', 'owned', 'redeemed', 'reactions', 'user_prefs', 'push_subs', 'ai_usage', 'dm_unread', 'quests']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, user.id);
     const people = this.sql.exec(`SELECT b AS id FROM friends WHERE a = ? UNION SELECT a FROM friends WHERE b = ?
       UNION SELECT to_id FROM friend_requests WHERE from_id = ? UNION SELECT from_id FROM friend_requests WHERE to_id = ?`,
       user.id, user.id, user.id, user.id).toArray().map(r => r.id);
     this.sql.exec('DELETE FROM lux_gifts WHERE to_id = ?', user.id);
+    this.sql.exec('DELETE FROM trades WHERE from_id = ? OR to_id = ?', user.id, user.id);
     this.sql.exec('DELETE FROM friends WHERE a = ? OR b = ?', user.id, user.id);
     this.sql.exec('DELETE FROM friend_requests WHERE from_id = ? OR to_id = ?', user.id, user.id);
     this.ctx.waitUntil(Promise.resolve().then(() => people.forEach(id => this.tellUser(id, { event: 'FRIENDS' }))));
@@ -1718,6 +1755,7 @@ export class LumenChat extends DurableObject {
       }
     }
     for (const m of messages) m.reactions = by.get(m.id) || [];
+    for (const m of messages) if (m.type === 'drop') m.drop = dropView(this, m.id);
     const mentioned = [...new Set(messages.flatMap(m => (m.mentions || []).map(x => x.id)))];
     const shown = new Map();
     for (let i = 0; i < mentioned.length; i += 90) {
@@ -1731,7 +1769,7 @@ export class LumenChat extends DurableObject {
   }
 
   react(user, body) {
-    const msg = this.sql.exec('SELECT id, channel, type FROM messages WHERE id = ?', Number(body.id) || 0).toArray()[0];
+    const msg = this.sql.exec('SELECT id, channel, type, user_id FROM messages WHERE id = ?', Number(body.id) || 0).toArray()[0];
     if (!msg) return fail('That message is gone.', 404);
     const room = this.room(user, msg.channel);
     if (!room) return this.roomFail(user, msg.channel, 'You can’t react there.');
@@ -1745,6 +1783,7 @@ export class LumenChat extends DurableObject {
       const kinds = this.sql.exec('SELECT COUNT(DISTINCT emoji) AS n, SUM(emoji = ?) AS here FROM reactions WHERE message_id = ?', emoji, msg.id).toArray()[0];
       if (!kinds.here && kinds.n >= MAX_REACTIONS) return fail('That message has the most reactions it can have.', 409);
       this.sql.exec('INSERT INTO reactions (message_id, user_id, emoji, created) VALUES (?, ?, ?, ?)', msg.id, user.id, emoji, Date.now());
+      if (msg.user_id !== user.id) questHit(this, user.id, 'react', 'm' + msg.id);
     }
     const reactions = this.withReactions([{ id: msg.id }])[0].reactions;
     this.broadcast(msg.channel, { event: 'REACT', message_id: msg.id, reactions });
@@ -1819,11 +1858,12 @@ export class LumenChat extends DurableObject {
     }
     if (user.role !== 'owner' && this.limited('msg:' + user.id, 8, 10e3)) return fail('You’re sending messages too fast. Slow down a little.', 429);
 
-    let replyTo = null;
+    let replyTo = null, replyOther = false;
     if (body.reply_to != null && type === 'text' && room.id !== FRIEND_BUS) {
-      const target = this.sql.exec('SELECT id FROM messages WHERE id = ? AND channel = ?', Number(body.reply_to) || 0, room.id).toArray()[0];
+      const target = this.sql.exec('SELECT id, user_id FROM messages WHERE id = ? AND channel = ?', Number(body.reply_to) || 0, room.id).toArray()[0];
       if (!target) return fail('The message you’re replying to is gone.', 404);
       replyTo = target.id;
+      replyOther = target.user_id !== user.id;
     }
     const partyId = type === 'party' ? 'party_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16) : null;
     const tags = type === 'text' && room.id !== FRIEND_BUS ? this.mentionsIn(user, content) : { mentions: [], everyone: false };
@@ -1851,6 +1891,8 @@ export class LumenChat extends DurableObject {
     this.pingMentions(saved);
     this.dmUnread(saved);
     if (room.id !== FRIEND_BUS) this.notifyMessage(saved, message, room);
+    if (type === 'text' && !room.special) questHit(this, user.id, 'chat');
+    if (replyOther) questHit(this, user.id, 'reply');
     return json({ message });
   }
 
@@ -2285,6 +2327,10 @@ export class LumenChat extends DurableObject {
       dailyAmount: DAILY_LUX,
       streak,
       nextDaily: DAILY_LUX + streakBonus(streak + 1),
+      streakNext: nextStreakReward(streak),   // the next streak reward: {day, lux}, or null after the last
+      quests: questView(this, userId),
+      weekly: weeklyShop(),
+      trades: tradesWaiting(this, userId),
       streakGraceUntil: streak ? u.last_daily + STREAK_GRACE : 0,
       owned: this.sql.exec('SELECT item FROM owned WHERE user_id = ?', userId).toArray().map(r => r.item),
       equipped: Object.fromEntries(SLOTS.map(s => [s, equipped[s] || null])),
@@ -2294,20 +2340,23 @@ export class LumenChat extends DurableObject {
     };
   }
 
-  // Both leaderboards. Working them out reads every account, so one answer is shared for BOARD_KEEP, or until the
+  // The leaderboards. Working them out reads every account, so one answer is shared for BOARD_KEEP, or until the
   // person asking has different numbers than it says (they'd see an old balance of their own).
   leaderboard(user) {
     if (this.limited('board:' + user.id, 30, 60e3)) return fail('Too many tries. Wait a minute.', 429);
-    const mine = this.sql.exec('SELECT lux, sent FROM users WHERE id = ?', user.id).toArray()[0];
+    questHit(this, user.id, 'board');
+    const mine = this.sql.exec('SELECT lux, sent, streak, last_daily FROM users WHERE id = ?', user.id).toArray()[0];
+    mine.streak = liveStreak(mine.streak, mine.last_daily);
     const seen = this.board && this.board.numbers.get(user.id);
-    if (!seen || Date.now() - this.board.at > BOARD_KEEP || seen.lux !== mine.lux || seen.sent !== mine.sent) this.board = this.makeBoard();
+    if (!seen || Date.now() - this.board.at > BOARD_KEEP || seen.lux !== mine.lux || seen.sent !== mine.sent || seen.streak !== mine.streak) this.board = this.makeBoard();
     const b = this.board;
-    const view = k => ({ top: b[k].top, people: b[k].people, me: { n: mine[k === 'lux' ? 'lux' : 'sent'], rank: b[k].ranks.get(user.id) || null } });
-    return json({ lux: view('lux'), chats: view('chats') });
+    const view = k => ({ top: b[k].top, people: b[k].people, me: { n: mine[k === 'chats' ? 'sent' : k], rank: b[k].ranks.get(user.id) || null } });
+    return json({ lux: view('lux'), chats: view('chats'), streak: view('streak') });
   }
 
   makeBoard() {
-    const all = this.sql.exec('SELECT id, lux, sent FROM users WHERE banned = 0 ORDER BY created').toArray();
+    const all = this.sql.exec('SELECT id, lux, sent, streak, last_daily FROM users WHERE banned = 0 ORDER BY created').toArray();
+    for (const u of all) u.streak = liveStreak(u.streak, u.last_daily);
     const roles = this.roles(), people = new Map();
     const person = id => {
       if (!people.has(id)) {
@@ -2324,17 +2373,18 @@ export class LumenChat extends DurableObject {
       rows.forEach((u, i) => ranks.set(u.id, i && rows[i - 1][col] === u[col] ? ranks.get(rows[i - 1].id) : i + 1));
       return { people: rows.length, ranks, top: rows.slice(0, BOARD_TOP).map(u => ({ rank: ranks.get(u.id), n: u[col], ...person(u.id) })) };
     };
-    return { at: Date.now(), numbers: new Map(all.map(u => [u.id, u])), lux: list('lux'), chats: list('sent') };
+    return { at: Date.now(), numbers: new Map(all.map(u => [u.id, u])), lux: list('lux'), chats: list('sent'), streak: list('streak') };
   }
 
   daily(user) {
-    const u = this.sql.exec('SELECT last_daily, streak FROM users WHERE id = ?', user.id).toArray()[0];
+    const u = this.sql.exec('SELECT last_daily, streak, streak_paid FROM users WHERE id = ?', user.id).toArray()[0];
     const now = Date.now();
     if (now - u.last_daily < DAY_MS) return json({ error: 'Your next daily Lux is ready at ' + when(u.last_daily + DAY_MS) + '.', wallet: this.wallet(user.id) }, 409);
     const streak = liveStreak(u.streak, u.last_daily, now) + 1;
-    const lux = DAILY_LUX + streakBonus(streak);
-    this.sql.exec('UPDATE users SET lux = lux + ?, last_daily = ?, streak = ? WHERE id = ?', lux, now, streak, user.id);
-    return json({ message: '+' + lux + ' Lux!' + (streak > 1 ? ' ' + streak + '-day streak.' : ''), lux, streak, wallet: this.wallet(user.id) });
+    const lux = DAILY_LUX + streakBonus(streak), paid = streak === 1 ? 0 : u.streak_paid, reward = streakReward(streak, paid);
+    this.sql.exec('UPDATE users SET lux = lux + ?, last_daily = ?, streak = ?, streak_paid = ? WHERE id = ?', lux + reward, now, streak, reward ? streak : paid, user.id);
+    return json({ message: '+' + lux + ' Lux!' + (streak > 1 ? ' ' + streak + '-day streak.' : '') + (reward ? ' Streak reward: +' + reward + ' Lux!' : ''),
+      lux: lux + reward, reward, streak, wallet: this.wallet(user.id) });
   }
 
   redeem(user, body) {
@@ -2470,6 +2520,7 @@ export class LumenChat extends DurableObject {
     const item = CATALOG[id];
     if (!item) return fail('No such item.', 404);
     if (item[2] === 'code') return fail('That item only comes from a promo code.', 403);
+    if (item[2] === 'weekly' && !weeklyShop().items.includes(id)) return fail('That item isn’t in the shop this week. It’ll be back.', 403);
     if (this.sql.exec('SELECT 1 FROM owned WHERE user_id = ? AND item = ?', user.id, id).toArray().length) return fail('You already own that.', 409);
     const lux = this.sql.exec('SELECT lux FROM users WHERE id = ?', user.id).toArray()[0].lux;
     if (lux < item[1]) {
