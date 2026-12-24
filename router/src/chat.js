@@ -164,13 +164,16 @@
  *                                                -> {reactions}; live {event:"REACT", message_id, reactions}
  *                                                reactions: [{emoji, count, users: [ids], names: [first few]}]
  *   POST /~chat/messages/edit {id, content}      change the text of your own message -> {event:"UPDATE"} for everyone
- *   Live: {event:"LOOK", user: {id, displayName, avatar, cosmetics, role}} when someone changes their display name,
+ *   Live: {event:"LOOK", user: {id, displayName, avatar, cosmetics, role, status}} when someone changes their display name, status,
  *   picture or cosmetics; every message shows its sender's current display name, picture and cosmetics.
  *   POST /~chat/banner                           body: a picture up to MAX_BANNER -> {banner: key}; the picture across the top of your profile
  *   POST /~chat/banner/clear                     back to the plain color
  *   POST /~chat/profile/edit {bio, bannerColor, displayName}  bio up to MAX_BIO characters; bannerColor "#rrggbb" or null;
  *                                                displayName: the name people see (up to MAX_DISPLAY_NAME), "" or null for none.
  *                                                Anyone can pick any display name; the username stays unique (sign-in, @mentions).
+ *                                                status: a short line under the name (up to MAX_STATUS), "" for none; statusUntil: when
+ *                                                it clears by itself (ms), 0 for never. No links (except the owner), and none while
+ *                                                timed out (a time out clears it). Everywhere it's {text, until} or null.
  *   GET  /~chat/profile?id= | ?name=             -> {profile}: username, displayName, role, avatar, banner, bannerColor, bio,
  *                                                cosmetics, joined
  *   GET  /~chat/file/<key>                       the file itself (anyone with the link; keys can't be guessed)
@@ -326,6 +329,15 @@ function cleanDisplayName(v) {
     .replace(/\s+/g, ' ').trim();
   return t || null;
 }
+const MAX_STATUS = 60;
+const STATUS_LONGEST = 8 * 24 * 60 * 60 * 1000;   // the furthest away a status can be set to clear (ms)
+// A status as saved: like a display name, but keeping the joiner that holds emoji like 👩‍💻 together; '' when nothing would show.
+function cleanStatus(v) {
+  const t = String(v ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  return /[^\s\u200d\ufe00-\ufe0f\u115f\u1160\u2800\u3164\uffa0]/.test(t) ? t : '';
+}
+const liveStatus = u => u.status && (!u.status_until || u.status_until > Date.now()) ? { text: u.status, until: u.status_until || null } : null;
 const MAX_REACTIONS = 20;  // different emoji on one message
 const MAX_FRIENDS = 500;
 const MAX_PENDING = 50;    // requests you've sent that are still waiting
@@ -534,7 +546,7 @@ export class LumenChat extends DurableObject {
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
       avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''", display_name: 'TEXT',
       mentions_read: 'INTEGER NOT NULL DEFAULT 0', streak: 'INTEGER NOT NULL DEFAULT 0', sent: 'INTEGER NOT NULL DEFAULT 0',
-      streak_paid: 'INTEGER NOT NULL DEFAULT 0'
+      streak_paid: 'INTEGER NOT NULL DEFAULT 0', status: "TEXT NOT NULL DEFAULT ''", status_until: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER',
@@ -872,7 +884,8 @@ export class LumenChat extends DurableObject {
     const token = this.bearer(request);
     if (!token) return null;
     return this.sql.exec(
-      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped, u.avatar, u.banner, u.display_name
+      `SELECT u.id, u.name, u.role, u.banned, u.ban_reason, u.timeout_until, u.timeout_reason, u.equipped, u.avatar, u.banner, u.display_name,
+              u.status, u.status_until
        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, await sha256(token)
     ).toArray()[0] || null;
   }
@@ -909,7 +922,7 @@ export class LumenChat extends DurableObject {
   }
 
   public(u) {
-    const out = { id: u.id, username: u.name, displayName: u.display_name || null, role: u.role, rank: u.rank, perms: u.role === 'owner' ? ALL_PERMS : u.perms, avatar: u.avatar || null };
+    const out = { id: u.id, username: u.name, displayName: u.display_name || null, role: u.role, rank: u.rank, perms: u.role === 'owner' ? ALL_PERMS : u.perms, avatar: u.avatar || null, status: liveStatus(u) };
     if (u.timeout_until > Date.now()) { out.timeoutUntil = u.timeout_until; out.timeoutReason = u.timeout_reason || ''; }
     return out;
   }
@@ -1468,7 +1481,7 @@ export class LumenChat extends DurableObject {
   profile(url) {
     const id = url.searchParams.get('id');
     const name = url.searchParams.get('name');
-    const cols = 'id, name, display_name, role, avatar, banner, banner_color, bio, equipped, created, streak, last_daily';
+    const cols = 'id, name, display_name, role, avatar, banner, banner_color, bio, equipped, created, streak, last_daily, status, status_until';
     let row;
     if (id) row = this.sql.exec(`SELECT ${cols} FROM users WHERE id = ?`, id).toArray()[0];
     else if (name) row = this.sql.exec(`SELECT ${cols} FROM users WHERE name_key = ?`, name.trim().toLowerCase()).toArray()[0];
@@ -1479,7 +1492,7 @@ export class LumenChat extends DurableObject {
     return json({ profile: {
       id: row.id, username: row.name, displayName: row.display_name || null, role: role.id, roleName: role.name, roleColor: role.color,
       avatar: row.avatar || null, banner: row.banner || null, bannerColor: row.banner_color || null, bio: row.bio || '',
-      cosmetics, joined: row.created, streak: liveStreak(row.streak, row.last_daily)
+      cosmetics, joined: row.created, streak: liveStreak(row.streak, row.last_daily), status: liveStatus(row)
     } });
   }
 
@@ -1527,20 +1540,34 @@ export class LumenChat extends DurableObject {
       if (c !== null && !/^#[0-9a-f]{6}$/i.test(String(c))) return fail('Pick a color like #5865f2.');
       sets.push('banner_color = ?'); args.push(c === null ? null : String(c).toLowerCase());
     }
-    let renamed = false;
+    let shown = false;   // something others see right away changed
+    if ('status' in body) {
+      const text = cleanStatus(body.status), until = Math.floor(Number(body.statusUntil) || 0);
+      if ([...text].length > MAX_STATUS) return fail('Your status can be at most ' + MAX_STATUS + ' characters.');
+      if (text) {
+        if (user.timeout_until > Date.now()) return fail('You can’t set a status while you’re timed out.', 403);
+        if (user.role !== 'owner' && hasLink(text)) return fail('Links can’t be used in a status.', 403);
+        if (until && (until <= Date.now() || until > Date.now() + STATUS_LONGEST)) return fail('Pick when your status should clear again.');
+      }
+      if (text !== user.status || (text && until !== user.status_until)) {
+        if (this.limited('status:' + user.id, 15, 600e3)) return fail('Too many status changes. Wait a few minutes.', 429);
+        shown = true;
+      }
+      sets.push('status = ?', 'status_until = ?'); args.push(text, text ? until : 0);
+    }
     if ('displayName' in body) {
       const name = cleanDisplayName(body.displayName);
       if (name && [...name].length > MAX_DISPLAY_NAME) return fail('Your display name can be at most ' + MAX_DISPLAY_NAME + ' characters.');
       if (name !== (user.display_name || null)) {
         if (this.limited('rename:' + user.id, 10, 600e3)) return fail('Too many name changes. Wait a few minutes.', 429);
-        renamed = true;
+        shown = true;
       }
       sets.push('display_name = ?'); args.push(name);
     }
     if (sets.length) this.sql.exec(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...args, user.id);
-    if (renamed) this.announceLook(user.id);
-    const row = this.sql.exec('SELECT bio, banner_color, display_name FROM users WHERE id = ?', user.id).toArray()[0];
-    return json({ bio: row.bio, bannerColor: row.banner_color, displayName: row.display_name || null });
+    if (shown) this.announceLook(user.id);
+    const row = this.sql.exec('SELECT bio, banner_color, display_name, status, status_until FROM users WHERE id = ?', user.id).toArray()[0];
+    return json({ bio: row.bio, bannerColor: row.banner_color, displayName: row.display_name || null, status: liveStatus(row) });
   }
 
   setAvatar(user, request) { return this.setPicture(user, request, 'avatar'); }
@@ -1648,10 +1675,11 @@ export class LumenChat extends DurableObject {
 
   friendLists(userId) {
     const people = (sql, ...args) => this.sql.exec(sql, ...args).toArray().map(r => ({
-      id: r.id, username: r.name, displayName: r.display_name || null, avatar: r.avatar || null, role: r.role, [r.since !== undefined ? 'since' : 'at']: r.since !== undefined ? r.since : r.at
+      id: r.id, username: r.name, displayName: r.display_name || null, avatar: r.avatar || null, role: r.role,
+      ...(r.since !== undefined ? { since: r.since, status: liveStatus(r) } : { at: r.at })
     }));
     return {
-      friends: people(`SELECT u.id, u.name, u.display_name, u.avatar, u.role, f.created AS since FROM friends f
+      friends: people(`SELECT u.id, u.name, u.display_name, u.avatar, u.role, u.status, u.status_until, f.created AS since FROM friends f
         JOIN users u ON u.id = CASE WHEN f.a = ? THEN f.b ELSE f.a END WHERE f.a = ? OR f.b = ? ORDER BY u.name_key`, userId, userId, userId),
       incoming: people(`SELECT u.id, u.name, u.display_name, u.avatar, u.role, r.created AS at FROM friend_requests r JOIN users u ON u.id = r.from_id
         WHERE r.to_id = ? ORDER BY r.created DESC`, userId),
@@ -1842,11 +1870,11 @@ export class LumenChat extends DurableObject {
 
   // Someone changed their picture or cosmetics: open pages redraw that person's messages.
   announceLook(userId) {
-    const u = this.sql.exec('SELECT id, display_name, avatar, equipped, role FROM users WHERE id = ?', userId).toArray()[0];
+    const u = this.sql.exec('SELECT id, display_name, avatar, equipped, role, status, status_until FROM users WHERE id = ?', userId).toArray()[0];
     if (!u) return;
     let cosmetics = {};
     try { cosmetics = JSON.parse(u.equipped || '{}'); } catch (e) {}
-    this.broadcastAll({ event: 'LOOK', user: { id: u.id, displayName: u.display_name || null, avatar: u.avatar || null, cosmetics, role: u.role } });
+    this.broadcastAll({ event: 'LOOK', user: { id: u.id, displayName: u.display_name || null, avatar: u.avatar || null, cosmetics, role: u.role, status: liveStatus(u) } });
   }
 
   post(user, body) {
@@ -2279,6 +2307,7 @@ export class LumenChat extends DurableObject {
     const reason = String(body.reason || '').trim().slice(0, 200);
     const until = minutes ? Date.now() + minutes * 60e3 : 0;
     this.sql.exec('UPDATE users SET timeout_until = ?, timeout_reason = ? WHERE id = ?', until, minutes ? reason : null, t.id);
+    if (minutes && this.sql.exec("UPDATE users SET status = '', status_until = 0 WHERE id = ? AND status != '' RETURNING id", t.id).toArray().length) this.announceLook(t.id);
     this.log(actor, minutes ? 'timeout' : 'end timeout', t.name, minutes ? minutes + ' min' + (reason ? ' — ' + reason : '') : '');
     return json({ ok: true, message: minutes ? t.name + ' is timed out until ' + when(until) + '.' : t.name + '’s timeout is lifted.' });
   }
