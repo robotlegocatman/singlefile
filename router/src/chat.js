@@ -99,6 +99,11 @@
  *                                                open pages get {event:"LUX_GIFT", gift}.
  *   GET  /~chat/wallet/gifts                     -> {received, sent, limits}: the last 20 each way
  *   POST /~chat/wallet/gifts/seen                the gifts in your wallet's newGifts have been shown
+ *   GET  /~chat/leaderboard                      -> {lux, chats}, each {top: [{rank, n, id, username, displayName, avatar, role,
+ *                                                roleName, roleColor, cosmetics, streak}], me: {rank, n}, people}: who has the most
+ *                                                Lux now, and who has sent the most messages in the official server's channels
+ *                                                (users.sent: not DMs, custom servers or calls; deleting one takes it off). The
+ *                                                first BOARD_TOP of each; equal numbers share a rank; banned accounts aren't in it.
  *   Promo codes are managed on the page /LumenProxy/codes/ (Lumen repo), by the owner and the Admin role only:
  *   GET  /~chat/insights                         -> request counts for /LumenProxy/insights/ (owner and Admin role;
  *                                                see insights.js; needs the CF_ANALYTICS_TOKEN secret)
@@ -252,6 +257,7 @@ const STREAK_STEP = 10;                // extra Lux for each streak day after th
 const STREAK_MAX_BONUS = 70;           // so a week-long streak gives 170 a day, and it stays there
 const VOTER_ID = /^[\w-]{8,64}$/;   // a page's browser id or voter id (home page poll, users online)
 const POLL_QUESTION = 200, POLL_OPTION = 60, POLL_OPTIONS = 6;   // the home page's poll: longest texts, most answers
+const BOARD_TOP = 25, BOARD_KEEP = 60e3;   // the leaderboards: how many people each shows, and how long one answer is reused (ms)
 const TYPING_EVERY = 2500;             // ms between typing notices from one socket
 // Links in messages: only the owner can send them (post, editMessage). Caught: anything with a scheme (https://, http://,
 // ws://, ftp://), www., IP addresses, and name.tld for the endings below (discord.gg, youtu.be, t.me, bit.ly, ...).
@@ -506,7 +512,7 @@ export class LumenChat extends DurableObject {
       timeout_until: 'INTEGER NOT NULL DEFAULT 0', timeout_reason: 'TEXT',
       lux: 'INTEGER NOT NULL DEFAULT ' + START_LUX, last_daily: 'INTEGER NOT NULL DEFAULT 0', equipped: "TEXT NOT NULL DEFAULT '{}'",
       avatar: 'TEXT', banner: 'TEXT', banner_color: 'TEXT', bio: "TEXT NOT NULL DEFAULT ''", display_name: 'TEXT',
-      mentions_read: 'INTEGER NOT NULL DEFAULT 0', streak: 'INTEGER NOT NULL DEFAULT 0'
+      mentions_read: 'INTEGER NOT NULL DEFAULT 0', streak: 'INTEGER NOT NULL DEFAULT 0', sent: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.addColumns('messages', { role: "TEXT NOT NULL DEFAULT 'member'", cosmetics: "TEXT NOT NULL DEFAULT '{}'",
       attachments: "TEXT NOT NULL DEFAULT '[]'", party_id: 'TEXT', edited: 'INTEGER', reply_to: 'INTEGER',
@@ -599,6 +605,12 @@ export class LumenChat extends DurableObject {
     if (this.once('owners:' + OWNER_IDS.join(','))) {
       this.sql.exec(`UPDATE users SET role = 'member' WHERE role = 'owner' AND id NOT IN (${OWNER_IDS.map(() => '?').join(',') || "''"})`, ...OWNER_IDS);
     }
+    // One time: message counts for the leaderboard start from the messages still kept (KEEP_PER_ROOM in each channel).
+    this.ctx.storage.transactionSync(() => {
+      if (!this.once('sent-counts')) return;
+      const counts = this.sql.exec("SELECT user_id, COUNT(*) AS n FROM messages WHERE type = 'text' AND channel IN (SELECT id FROM channels) GROUP BY user_id").toArray();
+      for (const c of counts) this.sql.exec('UPDATE users SET sent = ? WHERE id = ?', c.n, c.user_id);
+    });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     this.tickets = new Map();   // ticket -> {user, channel, until}
     this.hits = new Map();      // rate limits: key -> [timestamps]
@@ -757,6 +769,7 @@ export class LumenChat extends DurableObject {
         this.sql.exec('UPDATE lux_gifts SET seen = 1 WHERE to_id = ? AND seen = 0', user.id);
         return json({ wallet: this.wallet(user.id) });
       }
+      if (GET && route === 'leaderboard') return this.leaderboard(user);
       if (GET && route === 'insights/ga') {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await analytics(this.env));
@@ -1392,6 +1405,7 @@ export class LumenChat extends DurableObject {
     this.sql.exec('DELETE FROM friend_requests WHERE from_id = ? OR to_id = ?', user.id, user.id);
     this.ctx.waitUntil(Promise.resolve().then(() => people.forEach(id => this.tellUser(id, { event: 'FRIENDS' }))));
     this.sql.exec('DELETE FROM users WHERE id = ?', user.id);
+    this.board = null;
     return json({ ok: true });
   }
 
@@ -1819,6 +1833,7 @@ export class LumenChat extends DurableObject {
       JSON.stringify(tags.mentions), tags.everyone ? 1 : 0
     ).toArray()[0];
     for (const f of files) this.sql.exec('UPDATE uploads SET message_id = ? WHERE key = ?', saved.id, f.key);
+    if (type === 'text' && !room.special) this.sql.exec('UPDATE users SET sent = sent + 1 WHERE id = ?', user.id);   // the leaderboard
     this.indexMentions(saved.id, true);
     // Keep each room to its latest KEEP_PER_ROOM messages (and their files).
     if (saved.id % 50 === 0) {
@@ -2161,6 +2176,7 @@ export class LumenChat extends DurableObject {
     this.dropMessageFiles('id = ?', msg.id);
     this.pingMentions(msg);   // before the delete, so a reply still finds who it answered
     this.sql.exec('DELETE FROM messages WHERE id = ?', msg.id);
+    if (msg.type === 'text' && !cs && !DM_RE.test(msg.channel)) this.sql.exec('UPDATE users SET sent = MAX(0, sent - 1) WHERE id = ?', msg.user_id);
     const to = this.dmOther(msg.channel, msg.user_id);
     if (to && this.sql.exec('DELETE FROM dm_unread WHERE user_id = ? AND channel = ? AND message_id = ?', to, msg.channel, msg.id).rowsWritten) this.dmPing(to);
     this.broadcast(msg.channel, { event: 'DELETE', old: { id: msg.id, channel: msg.channel } });
@@ -2171,6 +2187,7 @@ export class LumenChat extends DurableObject {
     const gone = this.sql.exec('SELECT id, channel FROM messages WHERE user_id = ?', userId).toArray();
     this.dropMessageFiles('user_id = ?', userId);
     this.sql.exec('DELETE FROM messages WHERE user_id = ?', userId);
+    this.sql.exec('UPDATE users SET sent = 0 WHERE id = ?', userId);
     for (const m of gone) this.broadcast(m.channel, { event: 'DELETE', old: { id: m.id, channel: m.channel } });
     return gone.length;
   }
@@ -2215,6 +2232,7 @@ export class LumenChat extends DurableObject {
       try { if ((ws.deserializeAttachment() || {}).user === t.id) { ws.send(notice); ws.close(4003, 'banned'); } } catch (e) {}
     }
     const purged = body.purge ? this.purgeMessages(t.id) : 0;
+    this.board = null;   // off the leaderboards now
     this.log(actor, 'ban', t.name, (reason || '') + (body.purge ? ' (deleted ' + purged + ' messages)' : ''));
     return json({ ok: true, message: t.name + ' is banned' + (body.purge ? ' and ' + purged + ' of their messages were deleted' : '') + '.' });
   }
@@ -2274,6 +2292,39 @@ export class LumenChat extends DurableObject {
       newGifts: this.sql.exec('SELECT id, from_name, lux, note, free, at FROM lux_gifts WHERE to_id = ? AND seen = 0 ORDER BY id DESC LIMIT 10', userId)
         .toArray().map(g => ({ id: g.id, from: g.from_name, lux: g.lux, note: g.note, free: !!g.free, at: g.at }))
     };
+  }
+
+  // Both leaderboards. Working them out reads every account, so one answer is shared for BOARD_KEEP, or until the
+  // person asking has different numbers than it says (they'd see an old balance of their own).
+  leaderboard(user) {
+    if (this.limited('board:' + user.id, 30, 60e3)) return fail('Too many tries. Wait a minute.', 429);
+    const mine = this.sql.exec('SELECT lux, sent FROM users WHERE id = ?', user.id).toArray()[0];
+    const seen = this.board && this.board.numbers.get(user.id);
+    if (!seen || Date.now() - this.board.at > BOARD_KEEP || seen.lux !== mine.lux || seen.sent !== mine.sent) this.board = this.makeBoard();
+    const b = this.board;
+    const view = k => ({ top: b[k].top, people: b[k].people, me: { n: mine[k === 'lux' ? 'lux' : 'sent'], rank: b[k].ranks.get(user.id) || null } });
+    return json({ lux: view('lux'), chats: view('chats') });
+  }
+
+  makeBoard() {
+    const all = this.sql.exec('SELECT id, lux, sent FROM users WHERE banned = 0 ORDER BY created').toArray();
+    const roles = this.roles(), people = new Map();
+    const person = id => {
+      if (!people.has(id)) {
+        const u = this.sql.exec('SELECT id, name, display_name, role, avatar, equipped, streak, last_daily FROM users WHERE id = ?', id).one(), role = this.roleOf(u.role, roles);
+        let cosmetics = {};
+        try { cosmetics = JSON.parse(u.equipped || '{}'); } catch (e) {}
+        people.set(id, { id, username: u.name, displayName: u.display_name || null, avatar: u.avatar || null, role: role.id, roleName: role.name,
+          roleColor: role.color, cosmetics, streak: liveStreak(u.streak, u.last_daily) });
+      }
+      return people.get(id);
+    };
+    const list = col => {
+      const rows = all.filter(u => u[col] > 0).sort((a, b) => b[col] - a[col]), ranks = new Map();
+      rows.forEach((u, i) => ranks.set(u.id, i && rows[i - 1][col] === u[col] ? ranks.get(rows[i - 1].id) : i + 1));
+      return { people: rows.length, ranks, top: rows.slice(0, BOARD_TOP).map(u => ({ rank: ranks.get(u.id), n: u[col], ...person(u.id) })) };
+    };
+    return { at: Date.now(), numbers: new Map(all.map(u => [u.id, u])), lux: list('lux'), chats: list('sent') };
   }
 
   daily(user) {
