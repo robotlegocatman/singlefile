@@ -49,6 +49,7 @@
  *                                               {event:"TYPING", channel, user:{id, name}} (send {type:"typing"}, at most
  *                                               once every TYPING_EVERY per socket; others in the room get it) /
  *                                               {event:"SERVER"} (channels or roles changed) / {event:"SIGNED_OUT"} /
+ *                                               {event:"LATEST", channel, id}: the newest message there, on joining (0: none)
  *                                               {event:"DMS", dms:{channel: n}}: your unread DMs, on joining and whenever they
  *                                               change (send {type:"read"} while looking at a DM to mark it read)
  *   POST /~chat/ticket   {notify: "all"|"mentions"}  -> {ticket} for a notify socket: each signed-in Lumen page keeps one,
@@ -2601,6 +2602,9 @@ export class LumenChat extends DurableObject {
     this.ctx.acceptWebSocket(pair[1], [t.channel, 'u:' + t.user]);   // 'u:<id>': mention updates reach any room you have open
     pair[1].serializeAttachment({ user: t.user, channel: t.channel });
     try { pair[1].send(JSON.stringify(this.dmCounts(t.user))); } catch (e) {}
+    // The room's newest message: a page that loaded before it was sent sees it's behind, and asks for what it missed.
+    const last = this.sql.exec('SELECT id FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1', t.channel).toArray()[0];
+    try { pair[1].send(JSON.stringify({ event: 'LATEST', channel: t.channel, id: last ? last.id : 0 })); } catch (e) {}
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
