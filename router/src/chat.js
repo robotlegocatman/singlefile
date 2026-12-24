@@ -26,7 +26,7 @@
  *   GET  /~chat/profile?id=<id> | ?name=<name>  -> {profile} (or null)
  *   GET  /~chat/server                          -> {channels you can see, roles, permissions, me}
  * Chat
- *   GET  /~chat/messages?channel=<c>&limit=<n>  -> {messages}, oldest first
+ *   GET  /~chat/messages?channel=<c>&limit=<n>&before=<id>  -> {messages}, oldest first (before: only older ones)
  *   POST /~chat/messages {channel, content}     -> {message}; also sent live to everyone in the room. Links (hasLink) are
  *                                                refused for everyone but the owner, in every room and in edits.
  *   POST /~chat/delete-message {id}             your own message, or anyone's with manage_messages
@@ -126,6 +126,8 @@
  *                                                "cloudflare", via CF_ANALYTICS_TOKEN), or else this server's own count ("tracked").
  *                                                ai: Lumen AI answers and people per day (14 days), today's busiest
  *                                                accounts, and the account's Workers AI neurons (insights.js aiNeurons).
+ *   GET  /~chat/insights/servers                 -> {servers}: every custom server, for the page's read-only viewer (the
+ *                                                owner only; the messages come from GET messages, without joining)
  *   GET  /~chat/insights/ads                     -> Adsterra ad revenue for the same page (the owner only; see adsterra.js;
  *                                                needs the ADSTERRA_API_KEY secret)
  *   GET  /~chat/insights/popunder                -> {minutes}: the popunder setting (the owner only)
@@ -811,6 +813,10 @@ export class LumenChat extends DurableObject {
         if (user.role !== 'owner' && user.role !== 'admin') return fail('Only admins and the owner can see insights.', 403);
         return json(await analytics(this.env));
       }
+      if (GET && route === 'insights/servers') {   // every custom server, to look inside: the owner only
+        if (user.role !== 'owner') return fail('Only the owner can look inside servers.', 403);
+        return json({ servers: this.csAll() });
+      }
       if (GET && route === 'insights/ads') {   // ad revenue: the owner only
         if (user.role !== 'owner') return fail('Only the owner can see ad revenue.', 403);
         return json(await adsterra(this.env));
@@ -1180,6 +1186,18 @@ export class LumenChat extends DurableObject {
   csList(user) {
     return this.sql.exec('SELECT s.* FROM cserver_members m JOIN cservers s ON s.id = m.server_id WHERE m.user_id = ? ORDER BY m.joined, s.id', user.id)
       .toArray().map(r => this.csView(r, user));
+  }
+
+  // Every custom server, for the insights page's viewer. last: when its newest message was sent.
+  csAll() {
+    return this.sql.exec(`SELECT s.*, u.name AS owner_name, (SELECT COUNT(*) FROM cserver_members m WHERE m.server_id = s.id) AS members
+      FROM cservers s LEFT JOIN users u ON u.id = s.owner_id ORDER BY s.created DESC`).toArray().map(r => {
+      const channels = this.csLayout(r).channels.map(c => {
+        const m = this.sql.exec('SELECT created FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1', c.id).toArray()[0];
+        return { id: c.id, name: c.name, last: m ? m.created : 0 };
+      });
+      return { id: r.id, name: r.name, owner: r.owner_name || '', created: r.created, members: r.members, last: Math.max(0, ...channels.map(c => c.last)), channels };
+    });
   }
 
   csServer(user, row) { return json({ server: this.csView(row, user) }); }
@@ -1618,9 +1636,10 @@ export class LumenChat extends DurableObject {
     const room = this.room(user, url.searchParams.get('channel'));
     if (!room) return this.roomFail(user, url.searchParams.get('channel'), 'You can’t open that channel.');
     const limit = Math.max(1, Math.min(200, parseInt(url.searchParams.get('limit'), 10) || 100));
+    const before = parseInt(url.searchParams.get('before'), 10) || Number.MAX_SAFE_INTEGER;
     const rows = this.sql.exec(
-      `SELECT * FROM (SELECT ${MESSAGE_COLS} ${MESSAGE_FROM} WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC`,
-      room.id, limit
+      `SELECT * FROM (SELECT ${MESSAGE_COLS} ${MESSAGE_FROM} WHERE m.channel = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?) ORDER BY id ASC`,
+      room.id, before, limit
     ).toArray();
     return json({ messages: this.withReactions(rows.map(row)) });
   }
