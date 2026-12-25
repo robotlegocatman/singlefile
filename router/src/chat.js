@@ -73,6 +73,8 @@
  *   POST /~chat/push/test {dev}                  -> {found}: sends it a test notification
  *   GET  /~chat/ai                              -> {used, limit, left, resetAt}: Lumen AI answers today (limit 0: none)
  *   POST /~chat/ai {messages}                   -> Lumen AI's answer, streamed (the Worker answers this: ai.js)
+ *   POST /~chat/ai/nook {model}                 -> one question answered by a Nook model (no sign-in; no text is sent), counted
+ *                                                for the insights page. Browsers report these, so the numbers are approximate.
  * Moderation                                     user = username or id
  *   POST /~chat/mod/timeout {user, minutes, reason}   timeout_members; minutes 0 lifts it
  *   POST /~chat/mod/ban     {user, reason, purge}     ban_members; purge also deletes all their messages
@@ -126,6 +128,7 @@
  *                                                "cloudflare", via CF_ANALYTICS_TOKEN), or else this server's own count ("tracked").
  *                                                ai: Lumen AI answers and people per day (14 days), today's busiest
  *                                                accounts, and the account's Workers AI neurons (insights.js aiNeurons).
+ *                                                ai.nook: Nook questions per day (14 days) and per model (7 days).
  *   GET  /~chat/insights/servers                 -> {servers}: every custom server, for the page's read-only viewer (the
  *                                                owner only; the messages come from GET messages, without joining)
  *   GET  /~chat/insights/ads                     -> Adsterra ad revenue for the same page (the owner only; see adsterra.js;
@@ -213,7 +216,7 @@ import { cloudFrontVisitor } from './links.js';
 import { relayVisitor } from './relay.js';
 import { vapidKeys, validSubscription, sendPush } from './push.js';
 import { streakReward, nextStreakReward, weeklyShop, questHit, questView, questPlay, dropView, dropMake, dropClaim, trades, tradesWaiting, feeTo } from './economy.js';
-import { askAi, PER_DAY as AI_PER_DAY, PER_MINUTE as AI_PER_MINUTE, MODEL as AI_MODEL, nextReset, today } from './ai.js';
+import { askAi, NOOK_MODELS, PER_DAY as AI_PER_DAY, PER_MINUTE as AI_PER_MINUTE, MODEL as AI_MODEL, nextReset, today } from './ai.js';
 
 // Accounts that are owners. Add an id here (and push) to make that account an owner.
 const OWNER_IDS = ['d2fc2355-fa22-449b-a811-a89361a97838']; // robotlegocatman
@@ -574,6 +577,8 @@ export class LumenChat extends DurableObject {
     // Lumen AI answers per account per day (UTC date), for the daily limit (ai.js) and the insights page. Kept 30 days.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS ai_usage (user_id TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (user_id, day));
       CREATE INDEX IF NOT EXISTS ai_usage_by_day ON ai_usage (day);`);
+    // Questions answered by the AI page's Nook models, per day (UTC) and model, for the insights page. Kept 30 days.
+    this.sql.exec('CREATE TABLE IF NOT EXISTS nook_usage (day TEXT NOT NULL, model TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, model))');
     // Lux gifts: who gave how much to whom (free = an owner's gift that came from nowhere). seen = the receiver was shown it.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS lux_gifts (id INTEGER PRIMARY KEY AUTOINCREMENT, from_id TEXT NOT NULL, from_name TEXT NOT NULL,
         to_id TEXT NOT NULL, to_name TEXT NOT NULL, lux INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', free INTEGER NOT NULL DEFAULT 0,
@@ -715,6 +720,16 @@ export class LumenChat extends DurableObject {
     this.sql.exec('INSERT INTO ai_usage (user_id, day, n) VALUES (?, ?, 1) ON CONFLICT (user_id, day) DO UPDATE SET n = n + 1', user.id, this.aiDay);
     return json({ left: u.limit ? u.left - 1 : -1, limit: u.limit });
   }
+  // A Nook model answered someone on the AI page (the browser says so). Only which model and how many: no person, no text.
+  nookCount(body, ip) {
+    const model = String(body && body.model || '');
+    if (!Object.hasOwn(NOOK_MODELS, model)) return fail('Unknown model.');
+    if (this.limited('nook:' + ip, 60, 60e3)) return fail('Too many at once.', 429);
+    const day = today();
+    if (this.nookDay !== day) { this.nookDay = day; this.sql.exec('DELETE FROM nook_usage WHERE day < ?', today(Date.now() - 30 * DAY_MS)); }
+    this.sql.exec('INSERT INTO nook_usage (day, model, n) VALUES (?, ?, 1) ON CONFLICT (day, model) DO UPDATE SET n = n + 1', day, model);
+    return json({ ok: true });
+  }
   // The answer failed before it started: it doesn't count.
   aiRefund(user) {
     this.sql.exec('UPDATE ai_usage SET n = n - 1 WHERE user_id = ? AND day = ? AND n > 0', user.id, today());
@@ -743,6 +758,7 @@ export class LumenChat extends DurableObject {
       if (route === 'ws') return this.join(request, url);
       if (POST && route === 'signup') return await this.signup(await this.body(request), ip);
       if (POST && route === 'login') return await this.login(await this.body(request), ip);
+      if (POST && route === 'ai/nook') return this.nookCount(await this.body(request), ip);
 
       const user = await this.who(request);
       if (!user) return fail('Sign in first.', 401);
@@ -1138,7 +1154,20 @@ export class LumenChat extends DurableObject {
       model: AI_MODEL, perDay: AI_PER_DAY, resetAt: nextReset(now),
       days: days.map(day => ({ day, answers: counted[day] ? counted[day].answers : 0, people: counted[day] ? counted[day].people : 0 })),
       top: top.map(r => ({ name: r.name, answers: r.n })),
+      nook: this.nookStats(days),
       neurons: await aiNeurons(this.env)
+    };
+  }
+  // The Nook models for the insights page: questions per day, and per model over the last 7 days.
+  nookStats(days) {
+    const rows = this.sql.exec('SELECT day, model, n FROM nook_usage WHERE day >= ?', days[0]).toArray();
+    const sum = list => list.reduce((n, r) => n + r.n, 0);
+    return {
+      days: days.map(day => ({ day, questions: sum(rows.filter(r => r.day === day)) })),
+      models: Object.keys(NOOK_MODELS).map(id => {
+        const mine = rows.filter(r => r.model === id);
+        return { name: NOOK_MODELS[id], today: sum(mine.filter(r => r.day === days[13])), week: sum(mine.filter(r => r.day >= days[7])) };
+      }).sort((a, b) => b.week - a.week)
     };
   }
 

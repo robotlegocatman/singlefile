@@ -18,6 +18,13 @@
 
 export const MODEL = '@cf/google/gemma-4-26b-a4b-it';
 export const PER_DAY = 25;       // answers per account per day (the owner's account has no limit)
+// The AI page's other models. They run on Nook, an outside service, through a friend's Worker, so the browser asks it
+// directly; the page only says which model answered (POST /~chat/ai/nook), for the insights page. Same ids as MODELS in Lumen.
+export const NOOK_MODELS = {
+  'anthropic/claude-sonnet-5.6': 'Sonnet 5.6', 'anthropic/claude-haiku-5.5': 'Haiku 5.5', 'openai/gpt-6-luna': 'GPT-6 Luna',
+  'deepseek/deepseek-v4.1-flash': 'DeepSeek V4.1 Flash', 'deepseek/deepseek-v4.1-flash-1214': 'DeepSeek Flash 1214',
+  'meta/muse-ember-1.1': 'Muse Ember 1.1', 'upstage/solar-mini-4-5': 'Solar Mini 4.5'
+};
 export const PER_MINUTE = 6;      // and at most this many a minute
 const MAX_MESSAGE = 2000;         // characters in the new message
 const MAX_HISTORY = 8000;         // characters of conversation sent with it (oldest dropped first)
